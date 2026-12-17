@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>streamcast — live screen</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0e14;color:#e6edf3;font-family:system-ui,sans-serif}
+  #bar{display:flex;gap:12px;align-items:center;padding:8px 14px;background:#11161f;border-bottom:1px solid #263041;flex-wrap:wrap}
+  #bar b{color:#ff5d5d}
+  #stats{color:#8b98a9;font-size:13px;font-variant-numeric:tabular-nums}
+  button{background:#1f6feb;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer}
+  button:hover{background:#388bfd}
+  #wrap{height:calc(100% - 45px);display:flex;align-items:center;justify-content:center}
+  /* MJPEG transport (today) renders into <img>; Phase-1 WebRTC uses <video id=screenWE> */
+  #screen{max-width:100%;max-height:100%;object-fit:contain;background:#000}
+  #status{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#8b98a9;text-align:center}
+</style>
+</head>
+<body>
+<div id="bar">
+  <span><b>●</b> streamcast live</span>
+  <span id="stats">connecting…</span>
+  <span style="flex:1"></span>
+  <button id="fs">Fullscreen</button>
+  <button id="reconnect" hidden>Reconnect</button>
+</div>
+<div id="wrap">
+  <div id="status">Connecting to host…</div>
+  <img id="screen" alt="Live screen share" hidden>
+  <!-- Phase 1: <video id="screenWE" autoplay playsinline muted hidden></video> -->
+</div>
+<script>
+(function () {
+  var img = document.getElementById('screen');
+  var statsEl = document.getElementById('stats');
+  var statusEl = document.getElementById('status');
+  var reconnectBtn = document.getElementById('reconnect');
+  var pin = new URLSearchParams(location.search).get('pin') || sessionStorage.getItem('sc-pin') || '';
+
+  // Try WebRTC first when the host reports readiness (Phase 1 transport);
+  // MJPEG-over-WebSocket is the always-available fallback.
+  var ws = null, retryMs = 1000, frames = 0, fpsTimer = setInterval(tickFps, 1000);
+  var lastUrl = null;
+
+  function tickFps() {
+    if (frames > 0) statsEl.textContent = frames + ' fps' + (statsEl.dataset.extra || '');
+    frames = 0;
+  }
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    var url = proto + '://' + location.host + '/ws' + (pin ? '?pin=' + encodeURIComponent(pin) : '');
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = function () { retryMs = 1000; reconnectBtn.hidden = true; };
+    ws.onmessage = function (ev) {
+      if (typeof ev.data === 'string') {
+        try {
+          var m = JSON.parse(ev.data);
+          if (m.type === 'hello') {
+            img.hidden = false; statusEl.hidden = true;
+            statsEl.dataset.extra = ' · ' + m.width + '×' + m.height + ' · ' + m.transport;
+          } else if (m.type === 'stats') {
+            statsEl.dataset.extra = ' · ' + m.width + '×' + m.height +
+              ' · ' + m.bitrate_kbps + ' kbps · ' + m.viewers + ' viewers';
+          } else if (m.type === 'error') {
+            statusEl.hidden = false; statusEl.textContent = m.message;
+          }
+        } catch (e) { /* ignore non-JSON text */ }
+        return;
+      }
+      // Binary frame = one JPEG, MJPEG transport.
+      var blob = new Blob([ev.data], { type: 'image/jpeg' });
+      var u = URL.createObjectURL(blob);
+      img.src = u;
+      if (lastUrl) URL.revokeObjectURL(lastUrl);
+      lastUrl = u;
+      frames++;
+    };
+    ws.onclose = function () {
+      statusEl.hidden = false; statusEl.textContent = 'Connection lost — retrying…';
+      reconnectBtn.hidden = false;
+      setTimeout(connect, retryMs);
+      retryMs = Math.min(retryMs * 2, 10000);
+    };
+    ws.onerror = function () { try { ws.close(); } catch (e) {} };
+  }
+  reconnectBtn.onclick = function () { if (ws) ws.close(); };
+  document.getElementById('fs').onclick = function () {
+    var el = document.getElementById('wrap');
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (el.requestFullscreen) el.requestFullscreen();
+  };
+  if (!pin && new URLSearchParams(location.search).has('pin') === false) {
+    // No PIN configured by host normally: just connect. If host requires
+    // one and rejects us, the error message above tells the user to add ?pin=NNNN.
+  }
+  connect();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,262 @@
+//! Frame sources. `SyntheticSource` renders an animated test pattern —
+//! it works with no display server (headless, Wayland, CI) and doubles
+//! as the latency-test target (moving box + second hand). The real
+//! screen comes from `scrap` (X11/XWayland) behind the `capture-xcap` feature.
+
+use crate::config::SourceKind;
+use crate::pipeline::Frame;
+use std::time::{Duration, Instant};
+
+/// NOTE: deliberately not `Send` — some capture backends hold
+/// thread-affine handles (X11 connections). Sources are created and
+/// used inside the pipeline thread (see `runtime::spawn_pipeline`).
+pub trait FrameSource {
+    fn next_frame(&mut self) -> Option<Frame>;
+    fn label(&self) -> &'static str;
+}
+
+/// One pixel of the synthetic pattern at time `t_ms` (pure, testable).
+/// Gradient background + a white box sweeping horizontally + a blinking
+/// border that toggles every 500 ms (handy for eyeball latency checks).
+pub fn pattern_rgba(x: u32, y: u32, w: u32, h: u32, t_ms: u64) -> [u8; 4] {
+    let fx = if w <= 1 { 0.0 } else { x as f64 / (w - 1) as f64 };
+    let fy = if h <= 1 { 0.0 } else { y as f64 / (h - 1) as f64 };
+    // Diagonal gradient drifting with time.
+    let phase = ((t_ms / 1000) % 256) as u32;
+    let mut r = (fx * 200.0) as u32;
+    let mut g = (fy * 200.0) as u32;
+    let mut b = 80 + phase / 4;
+    r = (r + ((x + y) / 16) % 40).min(255);
+    g = (g + ((x / 32) % 30)).min(255);
+    b = b.min(255);
+
+    // Sweeping box: 10% wide, 25% tall, period 4 s across the width.
+    let period_ms = 4000u64;
+    let frac = (t_ms % period_ms) as f64 / period_ms as f64;
+    let box_w = (w as f64 * 0.10) as u32;
+    let box_x = (frac * (w.saturating_sub(box_w)) as f64) as u32;
+    let box_y = h / 2;
+    let box_h = h / 4;
+    if x >= box_x && x < box_x + box_w && y >= box_y && y < box_y + box_h {
+        return [255, 255, 255, 255];
+    }
+
+    // Blinking frame (toggles at 2 Hz).
+    let border = 6u32.min(w / 2).min(h / 2);
+    if (t_ms / 500).is_multiple_of(2) && (x < border || y < border || x >= w.saturating_sub(border) || y >= h.saturating_sub(border)) {
+        return [255, 0, 0, 255];
+    }
+
+    [r as u8, g as u8, b as u8, 255]
+}
+
+pub struct SyntheticSource {
+    width: u32,
+    height: u32,
+    started: Instant,
+}
+
+impl SyntheticSource {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self { width, height, started: Instant::now() }
+    }
+    /// Render the pattern for an absolute elapsed time (pure).
+    pub fn frame_at(&self, t_ms: u64) -> Frame {
+        let mut rgba = vec![0u8; (self.width * self.height * 4) as usize];
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let px = pattern_rgba(x, y, self.width, self.height, t_ms);
+                let i = ((y * self.width + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        Frame { width: self.width, height: self.height, rgba, captured_at: Instant::now() }
+    }
+}
+
+impl FrameSource for SyntheticSource {
+    fn next_frame(&mut self) -> Option<Frame> {
+        let t = self.started.elapsed().as_millis() as u64;
+        Some(self.frame_at(t))
+    }
+    fn label(&self) -> &'static str {
+        "synthetic"
+    }
+}
+
+/// Convert scrap's BGRA pixels to our RGBA layout (pure, tested).
+pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bgra.len());
+    for px in bgra.chunks_exact(4) {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+        out.push(px[3]);
+    }
+    out
+}
+
+/// Real screen capture via `scrap` (X11; under Wayland this sees the
+/// XWayland root window — native Wayland capture is Phase 3 via the
+/// xdg-desktop-portal). Enabled with feature `capture-xcap`.
+#[cfg(feature = "capture-xcap")]
+pub struct ScreenSource {
+    capturer: scrap::Capturer,
+}
+
+#[cfg(feature = "capture-xcap")]
+impl ScreenSource {
+    pub fn new() -> Result<Self, String> {
+        let display =
+            scrap::Display::primary().map_err(|e| format!("no primary display: {e}"))?;
+        let capturer =
+            scrap::Capturer::new(display).map_err(|e| format!("capturer init: {e}"))?;
+        Ok(Self { capturer })
+    }
+}
+
+#[cfg(feature = "capture-xcap")]
+impl FrameSource for ScreenSource {
+    fn next_frame(&mut self) -> Option<Frame> {
+        let (w, h) = (self.capturer.width() as u32, self.capturer.height() as u32);
+        match self.capturer.frame() {
+            Ok(frame) => {
+                let rgba = bgra_to_rgba(&frame);
+                if rgba.len() != (w * h * 4) as usize {
+                    return None;
+                }
+                Some(Frame { width: w, height: h, rgba, captured_at: Instant::now() })
+            }
+            Err(e) if e.to_string().to_lowercase().contains("would block") => None,
+            Err(_) => None,
+        }
+    }
+    fn label(&self) -> &'static str {
+        "scrap-screen"
+    }
+}
+
+/// Build the requested source at a fallback size (used when the real
+/// screen is unavailable, e.g. Wayland without portal support, or the
+/// `capture-xcap` feature is compiled out). Returns the boxed source
+/// plus a human-readable note when a fallback happened.
+pub fn make_source(
+    kind: SourceKind,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> (Box<dyn FrameSource>, Option<String>) {
+    match kind {
+        SourceKind::Synthetic => (Box::new(SyntheticSource::new(fallback_w, fallback_h)), None),
+        SourceKind::Screen => {
+            #[cfg(feature = "capture-xcap")]
+            {
+                match ScreenSource::new() {
+                    Ok(s) => (Box::new(s), None),
+                    Err(e) => {
+                        tracing::warn!("screen capture unavailable ({e}); falling back to synthetic pattern");
+                        (
+                            Box::new(SyntheticSource::new(fallback_w, fallback_h)),
+                            Some(format!("screen capture unavailable: {e} — showing synthetic test pattern")),
+                        )
+                    }
+                }
+            }
+            #[cfg(not(feature = "capture-xcap"))]
+            {
+                tracing::warn!("built without capture-xcap; falling back to synthetic pattern");
+                (
+                    Box::new(SyntheticSource::new(fallback_w, fallback_h)),
+                    Some("built without capture-xcap — showing synthetic test pattern".into()),
+                )
+            }
+        }
+    }
+}
+
+pub fn frame_interval(fps: u32) -> Duration {
+    if fps == 0 {
+        Duration::from_millis(33)
+    } else {
+        Duration::from_secs_f64(1.0 / fps as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pattern_gradient_base_varies_with_position() {
+        // Interior points at t=500ms (blink phase off), away from the sweep box.
+        let a = pattern_rgba(40, 40, 320, 240, 500);
+        let b = pattern_rgba(280, 200, 320, 240, 500);
+        assert_ne!(a, b);
+        assert_eq!(a[3], 255); // opaque alpha always
+        assert_eq!(b[3], 255);
+    }
+
+    #[test]
+    fn pattern_sweeping_box_moves_over_time() {
+        let w = 200u32;
+        let h = 100u32;
+        // At t=0 box starts at left edge mid-height; at t=2000 it's mid-screen.
+        let p0 = pattern_rgba(5, h / 2 + 2, w, h, 0);
+        let p_mid = pattern_rgba(5, h / 2 + 2, w, h, 2000);
+        assert_eq!(p0, [255, 255, 255, 255], "box should cover left edge at t=0");
+        assert_ne!(p_mid, [255, 255, 255, 255], "box should have moved away by t=2s");
+    }
+
+    #[test]
+    fn pattern_blink_border_toggles() {
+        let on = pattern_rgba(1, 1, 320, 240, 0);
+        let off = pattern_rgba(1, 1, 320, 240, 500);
+        assert_eq!(on, [255, 0, 0, 255]);
+        assert_ne!(off, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn synthetic_frames_have_requested_dims_and_change() {
+        let mut s = SyntheticSource::new(160, 90);
+        let f1 = s.next_frame().unwrap();
+        assert_eq!((f1.width, f1.height), (160, 90));
+        assert_eq!(f1.rgba.len(), 160 * 90 * 4);
+        let a = s.frame_at(0);
+        let b = s.frame_at(2_000);
+        assert_ne!(a.rgba, b.rgba, "pattern must animate");
+        assert_eq!(s.label(), "synthetic");
+    }
+
+    #[test]
+    fn make_source_synthetic_is_immediate() {
+        let (mut src, note) = make_source(SourceKind::Synthetic, 64, 48);
+        assert!(note.is_none());
+        let f = src.next_frame().unwrap();
+        assert_eq!((f.width, f.height), (64, 48));
+    }
+
+    #[cfg(not(feature = "capture-xcap"))]
+    #[test]
+    fn make_source_screen_falls_back_without_feature() {
+        let (mut src, note) = make_source(SourceKind::Screen, 64, 48);
+        assert!(note.is_some());
+        assert!(src.next_frame().is_some());
+    }
+
+    #[test]
+    fn bgra_to_rgba_swaps_red_and_blue() {
+        // BGRA pixel (B=10,G=20,R=30,A=255) -> RGBA (30,20,10,255)
+        assert_eq!(bgra_to_rgba(&[10, 20, 30, 255]), vec![30, 20, 10, 255]);
+        assert_eq!(bgra_to_rgba(&[]), Vec::<u8>::new());
+        assert_eq!(bgra_to_rgba(&[1, 2, 3]), Vec::<u8>::new()); // partial pixel dropped
+        assert_eq!(bgra_to_rgba(&[1, 2, 3, 4, 5, 6, 7, 8]).len(), 8);
+    }
+
+    #[test]
+    fn frame_interval_math() {
+        let i60 = frame_interval(60);
+        assert!(i60 > Duration::from_micros(16600) && i60 < Duration::from_micros(16700), "{i60:?}");
+        assert_eq!(frame_interval(0), Duration::from_millis(33));
+        let i30 = frame_interval(30);
+        assert!(i30 > Duration::from_millis(33) && i30 < Duration::from_millis(34), "{i30:?}");
+    }
+}
