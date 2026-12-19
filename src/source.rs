@@ -145,6 +145,7 @@ pub fn make_source(
     kind: SourceKind,
     fallback_w: u32,
     fallback_h: u32,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (Box<dyn FrameSource>, Option<String>) {
     match kind {
         SourceKind::Synthetic => (Box::new(SyntheticSource::new(fallback_w, fallback_h)), None),
@@ -161,7 +162,7 @@ pub fn make_source(
 
             #[cfg(feature = "capture-wayland")]
             if in_wayland {
-                match crate::wayland::WaylandSource::new() {
+                match crate::wayland::WaylandSource::new(cancel) {
                     Ok(s) => return (Box::new(s), None),
                     Err(e) => {
                         tracing::warn!("Wayland capture unavailable: {e}");
@@ -267,7 +268,7 @@ mod tests {
 
     #[test]
     fn make_source_synthetic_is_immediate() {
-        let (mut src, note) = make_source(SourceKind::Synthetic, 64, 48);
+        let (mut src, note) = make_source(SourceKind::Synthetic, 64, 48, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert!(note.is_none());
         let f = src.next_frame().unwrap();
         assert_eq!((f.width, f.height), (64, 48));
@@ -276,7 +277,7 @@ mod tests {
     #[cfg(not(feature = "capture-xcap"))]
     #[test]
     fn make_source_screen_falls_back_without_feature() {
-        let (mut src, note) = make_source(SourceKind::Screen, 64, 48);
+        let (mut src, note) = make_source(SourceKind::Screen, 64, 48, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert!(note.is_some());
         assert!(src.next_frame().is_some());
     }

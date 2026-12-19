@@ -14,18 +14,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Owns the stop flag for the capture/encode thread. Drop = stop.
+///
+/// Deliberately does NOT join the thread on drop: drop happens on the
+/// GUI executor/UI thread when the subscription is cancelled or the
+/// window closes, and joining there freezes the app if the pipeline
+/// thread is momentarily busy (portal dialog, frame wait). The thread
+/// observes the stop flag within ~500 ms (150 ms for the PipeWire
+/// loop) and exits on its own; dropping the JoinHandle detaches it.
 pub struct PipelineHandle {
     stop: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
+    _join: Option<std::thread::JoinHandle<()>>,
     pub fallback_note: Option<String>,
 }
 
 impl Drop for PipelineHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+        // `_join` drops here, detaching the thread (no join = no freeze).
     }
 }
 
@@ -47,8 +52,10 @@ pub fn spawn_pipeline(
     let join = std::thread::Builder::new()
         .name("pipeline".into())
         .spawn(move || {
-            let (mut source, fallback_note) = make_source(source_kind, preset.width, preset.height);
+            let (mut source, fallback_note) =
+                make_source(source_kind, preset.width, preset.height, Arc::clone(&stop_thread));
             let _ = note_tx.send(fallback_note);
+            tracing::info!("pipeline started: source={} preset={}", source.label(), preset.name);
             let mut queue: LatencyQueue<Frame> = LatencyQueue::new(2);
             let interval = frame_interval(preset.fps);
             let interval_ms = interval.as_secs_f64() * 1000.0;
@@ -134,7 +141,7 @@ pub fn spawn_pipeline(
         tracing::warn!("{n}");
     }
 
-    PipelineHandle { stop, join: Some(join), fallback_note }
+    PipelineHandle { stop, _join: Some(join), fallback_note }
 }
 
 /// Headless runner: pipeline + HTTP/WS server until Ctrl-C.
@@ -195,8 +202,12 @@ mod tests {
             Err(e) => panic!("no frame from pipeline within 2s: {e}"),
         }
         assert!(stats.snapshot().frames_encoded >= 1);
-        drop(handle); // must join promptly, not hang
-        assert!(!stats.snapshot().running || stats.snapshot().frames_encoded >= 1);
+        drop(handle); // detach: must return immediately, thread stops async
+        let deadline = Instant::now() + StdDuration::from_secs(3);
+        while stats.snapshot().running {
+            assert!(Instant::now() < deadline, "pipeline thread did not stop within 3s of drop");
+            std::thread::sleep(StdDuration::from_millis(20));
+        }
     }
 }
 

@@ -109,21 +109,60 @@ pub struct WaylandSource {
     stop: Arc<AtomicBool>,
     quitter: Option<LoopQuitter>,
     thread: Option<std::thread::JoinHandle<()>>,
-    // Kept alive for the source's lifetime: the portal session and its
-    // zbus connection live on this runtime.
-    _runtime: tokio::runtime::Runtime,
-    _session: Session<Screencast>,
+    // Closed explicitly in Drop (while the shared portal runtime is
+    // still alive) so the backend cleans up synchronously and the
+    // next session's picker dialog works.
+    session: Option<Session<Screencast>>,
 }
 
-impl WaylandSource {
-    pub fn new() -> Result<Self, String> {
-        // 1) Portal: create session, async user picker dialog, get fd+node.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+/// One process-wide runtime for all portal work. Never dropped: the
+/// zbus connection persists across stop/start cycles, and every
+/// session is explicitly closed while it lives. (Previously each
+/// source owned a runtime that dropped *before* its session, leaving
+/// zombie portal sessions that blocked the next picker dialog.)
+fn portal_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .map_err(|e| format!("tokio runtime: {e}"))?;
-        let (fd, node_id, session) = runtime.block_on(setup_portal())?;
+            .expect("portal tokio runtime")
+    })
+}
+
+impl WaylandSource {
+    /// `cancel` is the pipeline stop flag: if the user stops streaming
+    /// while the portal picker dialog is still open, we bail out
+    /// instead of blocking the pipeline thread in `block_on` forever
+    /// (which froze the app when closing it during/after a stop).
+    pub fn new(cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        // 1) Portal setup on its own thread (it blocks on the dialog).
+        //    We poll the cancel flag instead of blocking with it.
+        type SetupResult = Result<(OwnedFd, u32, Session<Screencast>), String>;
+        let (tx, rx) = std::sync::mpsc::channel::<SetupResult>();
+        let cancel_setup = Arc::clone(&cancel);
+        std::thread::Builder::new()
+            .name("portal-setup".into())
+            .spawn(move || {
+                let _ = tx.send(portal_runtime().block_on(setup_portal(cancel_setup)));
+            })
+            .map_err(|e| format!("spawn portal setup thread: {e}"))?;
+        let (fd, node_id, session) = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Ok(v)) => break v,
+                Ok(Err(e)) => return Err(e),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("cancelled (stop pressed while portal dialog open)".to_string());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("portal setup thread died".to_string());
+                }
+            }
+        };
+        tracing::info!("wayland portal ready (node {node_id}); starting pipewire capture thread");
 
         // 2) PipeWire loop thread consuming the remote node.
         let slot: SharedSlot = Arc::new((Mutex::new(Slot::default()), Condvar::new()));
@@ -144,8 +183,7 @@ impl WaylandSource {
             stop,
             quitter: Some(LoopQuitter(loop_ptr)),
             thread: Some(thread),
-            _runtime: runtime,
-            _session:session,
+            session: Some(session),
         })
     }
 }
@@ -178,6 +216,7 @@ impl FrameSource for WaylandSource {
 
 impl Drop for WaylandSource {
     fn drop(&mut self) {
+        tracing::debug!("wayland source dropping: stopping pipewire thread");
         self.stop.store(true, Ordering::Relaxed);
         if let Some(q) = self.quitter.take() {
             if !q.0.is_null() {
@@ -187,23 +226,58 @@ impl Drop for WaylandSource {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // Close the portal session explicitly while the shared runtime
+        // is alive, so the backend tears it down synchronously and the
+        // next Start gets a working picker dialog. (Letting the
+        // runtime/connection die first left zombie sessions behind.)
+        if let Some(session) = self.session.take() {
+            let rt = portal_runtime();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Already inside a runtime (shouldn't happen for this
+                // type, but be safe): close detached instead of block_on.
+                let _ = rt.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                });
+            } else {
+                let _ = rt.block_on(async {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                });
+            }
+            tracing::debug!("portal session closed");
+        }
     }
 }
 
-/// Portal setup, run on the source's private tokio runtime.
-/// Blocks until the user picks a source in the portal dialog.
-async fn setup_portal() -> Result<(OwnedFd, u32, Session<Screencast>), String> {
-    use ashpd::desktop::screencast::{CursorMode, SelectSourcesOptions, SourceType};
-    use ashpd::desktop::PersistMode;
-
+/// Portal setup on the shared runtime. Blocks until the user picks a
+/// source in the portal dialog. On any failure (including cancel) the
+/// session is explicitly closed before returning, so no zombie
+/// sessions accumulate across restarts.
+async fn setup_portal(cancel: Arc<AtomicBool>) -> Result<(OwnedFd, u32, Session<Screencast>), String> {
     let proxy = Screencast::new().await.map_err(|e| format!("no ScreenCast portal: {e}"))?;
     let session = proxy
         .create_session(Default::default())
         .await
         .map_err(|e| format!("create_session: {e}"))?;
+    match setup_rest(&proxy, &session, &cancel).await {
+        Ok((fd, node_id)) => Ok((fd, node_id, session)),
+        Err(e) => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+            Err(e)
+        }
+    }
+}
+
+async fn setup_rest(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    cancel: &AtomicBool,
+) -> Result<(OwnedFd, u32), String> {
+    use ashpd::desktop::PersistMode;
+    use ashpd::desktop::screencast::{CursorMode, SelectSourcesOptions, SourceType};
+
     proxy
         .select_sources(
-            &session,
+            session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(CursorMode::EMBEDDED)
                 .set_sources(SourceType::MONITOR)
@@ -215,22 +289,25 @@ async fn setup_portal() -> Result<(OwnedFd, u32, Session<Screencast>), String> {
         .response()
         .map_err(|e| format!("select_sources response: {e}"))?;
     let started = proxy
-        .start(&session, None, Default::default())
+        .start(session, None, Default::default())
         .await
         .map_err(|e| format!("start (portal dialog): {e}"))?
         .response()
         .map_err(|e| format!("start response: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled while portal dialog was open".to_string());
+    }
     let node_id = started
         .streams()
         .first()
         .map(|s| s.pipe_wire_node_id())
         .ok_or_else(|| "portal returned no streams".to_string())?;
     let fd = proxy
-        .open_pipe_wire_remote(&session, Default::default())
+        .open_pipe_wire_remote(session, Default::default())
         .await
         .map_err(|e| format!("open_pipe_wire_remote: {e}"))?;
     tracing::info!("wayland portal session live (pipewire node {node_id})");
-    Ok((fd, node_id, session))
+    Ok((fd, node_id))
 }
 
 fn set_slot_error(slot: &SharedSlot, msg: String) {
@@ -253,6 +330,7 @@ fn pw_thread_main(
         tracing::error!("pipewire capture failed: {e}");
         set_slot_error(&slot, e);
     }
+    tracing::info!("pipewire capture thread exited");
     let (lock, cvar) = &*slot;
     lock.lock().unwrap().finished = true;
     cvar.notify_all();
@@ -262,7 +340,7 @@ fn pw_run(
     fd: OwnedFd,
     node_id: u32,
     slot: SharedSlot,
-    _stop: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     ptr_tx: std::sync::mpsc::Sender<usize>,
 ) -> Result<(), String> {
     use pipewire as pw;
@@ -441,6 +519,24 @@ fn pw_run(
             &mut params,
         )
         .map_err(|e| format!("stream connect to node {node_id}: {e}"))?;
+
+    // Reliable quit: `pw_main_loop_quit` from another thread does not
+    // wake a loop blocked in ppoll with no pending events (static
+    // desktop = no frames = no events), which previously left this
+    // thread (and its portal session) zombie-alive after Stop. A
+    // timer on the loop thread checks the stop flag every 150 ms and
+    // quits from inside the loop — guaranteed to run.
+    let loop_raw = mainloop.as_raw_ptr() as usize;
+    let timer_stop = Arc::clone(&stop);
+    let _timer = mainloop.loop_().add_timer(move |_| {
+        if timer_stop.load(Ordering::Relaxed) {
+            unsafe { pw::sys::pw_main_loop_quit(loop_raw as *mut pw::sys::pw_main_loop) };
+        }
+    });
+    _timer
+        .update_timer(Some(Duration::from_millis(150)), Some(Duration::from_millis(150)))
+        .into_result()
+        .map_err(|e| format!("arm stop timer: {e:?}"))?;
 
     tracing::info!("pipewire capture streaming (node {node_id})");
     mainloop.run();
