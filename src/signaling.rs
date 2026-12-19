@@ -42,6 +42,8 @@ pub enum ServerMsg {
         bitrate_kbps: u64,
         frames_dropped: u64,
         uptime_secs: u64,
+        encode_ms: f64,
+        frame_age_ms: f64,
     },
     Pong,
     Error { message: String },
@@ -84,6 +86,7 @@ mod tests {
         let s = ServerMsg::Stats {
             viewers: 1, fps: 29.7, width: 1280, height: 720,
             bitrate_kbps: 2500, frames_dropped: 3, uptime_secs: 42,
+            encode_ms: 12.5, frame_age_ms: 40.0,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<ServerMsg>(&j).unwrap(), s);

@@ -21,14 +21,17 @@ futures-util = "0.3"
 # Real screen capture (xcap). Optional so headless/CI builds work
 # without a display server; synthetic source is always available.
 scrap = { version = "0.5", optional = true }
+ashpd = { version = "*", features = ["tokio", "screencast"], optional = true }
+pipewire = { version = "*", optional = true }
 
 # Iced GUI. Optional so `--no-default-features` builds a headless server.
 iced = { version = "0.14", features = ["tokio", "image", "svg"], optional = true }
 
 [features]
-default = ["gui", "capture-xcap"]
+default = ["gui", "capture-xcap", "capture-wayland"]
 gui = ["dep:iced"]
 capture-xcap = ["dep:scrap"]
+capture-wayland = ["dep:ashpd", "dep:pipewire"]
 
 [dev-dependencies]
 tokio-tungstenite = "0.26"

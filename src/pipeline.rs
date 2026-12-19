@@ -93,6 +93,31 @@ pub fn scaled_dims(src_w: u32, src_h: u32, box_w: u32, box_h: u32) -> (u32, u32)
     (w.max(2), h.max(2))
 }
 
+/// Adaptive resolution: if encoding one frame takes more than twice
+/// the frame interval for a sustained stretch (slow CPU, debug build,
+/// 1080p60 preset...), step the encode box down (×0.75, floor 360p)
+/// so latency stays bounded instead of drifting seconds behind.
+/// Only ever steps down within a session (no oscillation); the GUI
+/// presets remain the starting point on each Start.
+pub fn adaptive_box(
+    cur_w: u32,
+    cur_h: u32,
+    encode_ms: f64,
+    interval_ms: f64,
+    frames_since_change: u64,
+) -> (u32, u32) {
+    const COOLDOWN: u64 = 60;
+    if frames_since_change < COOLDOWN || interval_ms <= 0.0 {
+        return (cur_w, cur_h);
+    }
+    if encode_ms > interval_ms * 2.0 && cur_h > 360 {
+        let new_h = ((cur_h as f64 * 0.75) as u32).max(360) & !1;
+        let new_w = ((cur_w as f64 * new_h as f64 / cur_h as f64) as u32) & !1;
+        return (new_w.max(2), new_h);
+    }
+    (cur_w, cur_h)
+}
+
 /// Rough MJPEG bitrate for a given average encoded frame size.
 pub fn estimated_kbps(avg_frame_bytes: f64, fps: f64) -> u64 {
     if avg_frame_bytes <= 0.0 || fps <= 0.0 {
@@ -165,6 +190,25 @@ mod tests {
         assert_eq!(scaled_dims(0, 0, 1280, 720), (2, 2));
         assert_eq!(scaled_dims(1920, 1080, 0, 0), (2, 2));
         assert_eq!(scaled_dims(1, 1, 1280, 720), (2, 2));
+    }
+
+    #[test]
+    fn adaptive_box_steps_down_when_encode_too_slow() {
+        // 720p box, encode 100ms vs 33ms interval -> step down to ~540p.
+        let (w, h) = adaptive_box(1280, 720, 100.0, 33.0, 120);
+        assert_eq!(h, 540);
+        assert_eq!(w, 960);
+        // Cooldown: no change right after a step.
+        assert_eq!(adaptive_box(960, 540, 500.0, 33.0, 10), (960, 540));
+        // Fast encode: no change.
+        assert_eq!(adaptive_box(1280, 720, 10.0, 33.0, 120), (1280, 720));
+        // Just above interval but under 2x: no change.
+        assert_eq!(adaptive_box(1280, 720, 65.0, 33.0, 120), (1280, 720));
+        // Floor at 360p.
+        let (w2, h2) = adaptive_box(640, 360, 900.0, 33.0, 120);
+        assert_eq!((w2, h2), (640, 360));
+        let (_, h3) = adaptive_box(854, 480, 900.0, 33.0, 120);
+        assert_eq!(h3, 360);
     }
 
     #[test]

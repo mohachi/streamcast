@@ -15,3 +15,5 @@ pub mod signaling;
 pub mod source;
 pub mod stats;
 pub mod viewer;
+#[cfg(feature = "capture-wayland")]
+pub mod wayland;

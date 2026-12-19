@@ -20,9 +20,12 @@ Then open the printed join URL (`http://<your-lan-ip>:8080[/qr.svg]`)
 in any browser on the same network.
 
 **Sources:** `synthetic` = animated test pattern (works everywhere,
-incl. headless/Wayland/CI). `screen` = real display via X11/XWayland
-(`scrap`, feature `capture-xcap`; native Wayland capture is a later
-phase). Release builds stream 720p30 at ~30 fps; use `--release`.
+incl. headless/CI). `screen` = real display, backend chosen by
+session: **Wayland** (xdg-desktop-portal ScreenCast + PipeWire — a
+source-picker dialog appears on every start, as Wayland requires;
+verified on Hyprland at 1920x1080 ~35 fps) or **X11** (`scrap`).
+Diagnose capture with `cargo run --example screen_probe --release`
+(saves a frame to `/tmp/opencode/screen-probe.png`). Use `--release`.
 
 ## Tests
 
@@ -34,5 +37,11 @@ cargo test --no-default-features   # core only (no GUI/capture deps)
 ## Current transport
 
 MJPEG-over-WebSocket (works in every browser today, ~3–11 Mbps on
-LAN). The WebRTC signaling messages and `FrameSink`-style boundary are
+LAN). Measured pipeline (synthetic, release): encode 20 ms /
+frame-age 23 ms @720p30; 52 ms / 61 ms @1080p30. The viewer uses a
+latest-wins canvas decoder (no decode queue drift) and shows
+encode/age stats live. If encoding can't keep up (old CPU, debug
+build), resolution steps down automatically (floor 360p). **Use
+`--release`** — debug builds encode ~10x slower and add seconds of
+latency (the app warns about this at startup). The WebRTC signaling messages and `FrameSink`-style boundary are
 already in place for the Phase-1 `str0m` SFU migration (VP8 → H.264).

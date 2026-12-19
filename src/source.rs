@@ -62,6 +62,7 @@ impl SyntheticSource {
     }
     /// Render the pattern for an absolute elapsed time (pure).
     pub fn frame_at(&self, t_ms: u64) -> Frame {
+        let started = Instant::now();
         let mut rgba = vec![0u8; (self.width * self.height * 4) as usize];
         for y in 0..self.height {
             for x in 0..self.width {
@@ -70,7 +71,7 @@ impl SyntheticSource {
                 rgba[i..i + 4].copy_from_slice(&px);
             }
         }
-        Frame { width: self.width, height: self.height, rgba, captured_at: Instant::now() }
+        Frame { width: self.width, height: self.height, rgba, captured_at: started }
     }
 }
 
@@ -148,27 +149,65 @@ pub fn make_source(
     match kind {
         SourceKind::Synthetic => (Box::new(SyntheticSource::new(fallback_w, fallback_h)), None),
         SourceKind::Screen => {
-            #[cfg(feature = "capture-xcap")]
-            {
-                match ScreenSource::new() {
-                    Ok(s) => (Box::new(s), None),
+            // Real screen, best backend for the session type:
+            //  1. Wayland: portal ScreenCast + PipeWire (the only way to
+            //     see native Wayland windows; X11 sees only XWayland root).
+            //  2. X11: scrap.
+            //  3. Synthetic pattern (always works) with an explanatory note.
+            let mut problems: Vec<String> = Vec::new();
+            let in_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+            #[allow(unused_mut, unused_assignments)]
+            let mut wayland_failed = false;
+
+            #[cfg(feature = "capture-wayland")]
+            if in_wayland {
+                match crate::wayland::WaylandSource::new() {
+                    Ok(s) => return (Box::new(s), None),
                     Err(e) => {
-                        tracing::warn!("screen capture unavailable ({e}); falling back to synthetic pattern");
-                        (
-                            Box::new(SyntheticSource::new(fallback_w, fallback_h)),
-                            Some(format!("screen capture unavailable: {e} — showing synthetic test pattern")),
-                        )
+                        tracing::warn!("Wayland capture unavailable: {e}");
+                        problems.push(format!("wayland capture: {e}"));
+                        wayland_failed = true;
                     }
                 }
             }
-            #[cfg(not(feature = "capture-xcap"))]
-            {
-                tracing::warn!("built without capture-xcap; falling back to synthetic pattern");
-                (
-                    Box::new(SyntheticSource::new(fallback_w, fallback_h)),
-                    Some("built without capture-xcap — showing synthetic test pattern".into()),
-                )
+
+            // Under Wayland, X11 capture only sees the (black) XWayland
+            // root — skip it when the portal path was tried and failed
+            // (e.g. user cancelled the picker), synthetic is clearer.
+            #[cfg(feature = "capture-xcap")]
+            if !wayland_failed {
+                match ScreenSource::new() {
+                    Ok(s) => {
+                        let note = if problems.is_empty() {
+                            None
+                        } else {
+                            Some(format!(
+                                "{} — falling back to X11 capture (may be black under Wayland)",
+                                problems.join("; ")
+                            ))
+                        };
+                        return (Box::new(s), note);
+                    }
+                    Err(e) => {
+                        tracing::warn!("X11 screen capture unavailable: {e}");
+                        problems.push(format!("x11 capture: {e}"));
+                    }
+                }
             }
+
+            #[cfg(not(any(feature = "capture-wayland", feature = "capture-xcap")))]
+            problems.push("built without any real capture backend".into());
+
+            let reason = if problems.is_empty() {
+                "no capture backend available".to_string()
+            } else {
+                problems.join("; ")
+            };
+            tracing::warn!("real screen capture unavailable ({reason}); using synthetic pattern");
+            (
+                Box::new(SyntheticSource::new(fallback_w, fallback_h)),
+                Some(format!("screen capture unavailable ({reason}) — showing synthetic test pattern")),
+            )
         }
     }
 }

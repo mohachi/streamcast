@@ -91,6 +91,8 @@ async fn stats_json(State(s): State<AppState>) -> Json<Value> {
         "frames_encoded": snap.frames_encoded,
         "frames_dropped": snap.frames_dropped,
         "uptime_secs": snap.uptime_secs,
+        "encode_ms": snap.encode_ms,
+        "frame_age_ms": snap.frame_age_ms,
     }))
 }
 
@@ -152,6 +154,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     bitrate_kbps: snap.bitrate_kbps,
                                     frames_dropped: snap.frames_dropped,
                                     uptime_secs: snap.uptime_secs,
+                                    encode_ms: snap.encode_ms,
+                                    frame_age_ms: snap.frame_age_ms,
                                 };
                                 let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
                             }

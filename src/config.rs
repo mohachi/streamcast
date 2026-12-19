@@ -15,7 +15,7 @@ impl SourceKind {
     pub fn parse(s: &str) -> Result<Self, ConfigError> {
         match s.to_ascii_lowercase().as_str() {
             "synthetic" | "test" | "pattern" => Ok(Self::Synthetic),
-            "screen" | "scrap" | "real" => Ok(Self::Screen),
+            "screen" | "scrap" | "wayland" | "real" => Ok(Self::Screen),
             other => Err(ConfigError::BadValue(format!("unknown source '{other}' (want synthetic|screen)"))),
         }
     }

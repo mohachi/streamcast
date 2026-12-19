@@ -39,6 +39,13 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    if cfg!(debug_assertions) {
+        tracing::warn!(
+            "DEBUG build: JPEG encoding is ~10x slower than release — latency will be seconds. \
+             Rebuild with `cargo run --release` for live streaming."
+        );
+    }
+
     let args = Args::parse();
     let settings = Settings {
         port: args.port,

@@ -64,6 +64,37 @@ impl FpsMeter {
     }
 }
 
+/// EMA of encode duration and frame age (capture→published).
+/// This is the number that tells you *why* latency is what it is:
+/// if encode_ms ≈ frame_age_ms ≈ 300, the encoder is the bottleneck.
+#[derive(Debug, Clone, Copy)]
+pub struct LatencyEma {
+    pub encode_ms: f64,
+    pub age_ms: f64,
+    pub samples: u64,
+}
+
+impl Default for LatencyEma {
+    fn default() -> Self {
+        Self { encode_ms: 0.0, age_ms: 0.0, samples: 0 }
+    }
+}
+
+impl LatencyEma {
+    pub fn record(&mut self, encode: Duration, age: Duration) {
+        let (e, a) = (encode.as_secs_f64() * 1000.0, age.as_secs_f64() * 1000.0);
+        if self.samples == 0 {
+            self.encode_ms = e;
+            self.age_ms = a;
+        } else {
+            let alpha = 0.2;
+            self.encode_ms += alpha * (e - self.encode_ms);
+            self.age_ms += alpha * (a - self.age_ms);
+        }
+        self.samples += 1;
+    }
+}
+
 #[derive(Debug)]
 pub struct Stats {
     pub running: AtomicBool,
@@ -76,6 +107,7 @@ pub struct Stats {
     pub height: AtomicU32,
     pub target_fps: AtomicU32,
     meter: Mutex<FpsMeter>,
+    latency: Mutex<LatencyEma>,
     started_at: Mutex<Option<Instant>>,
 }
 
@@ -98,6 +130,7 @@ impl Stats {
             height: AtomicU32::new(0),
             target_fps: AtomicU32::new(0),
             meter: Mutex::new(FpsMeter::new(Duration::from_secs(2), 600)),
+            latency: Mutex::new(LatencyEma::default()),
             started_at: Mutex::new(None),
         }
     }
@@ -123,6 +156,12 @@ impl Stats {
         self.frames_encoded.fetch_add(1, Ordering::Relaxed);
         self.bytes_encoded.fetch_add(bytes as u64, Ordering::Relaxed);
         self.meter.lock().unwrap().record();
+    }
+    pub fn record_latency(&self, encode: Duration, frame_age: Duration) {
+        self.latency.lock().unwrap().record(encode, frame_age);
+    }
+    pub fn latency(&self) -> LatencyEma {
+        *self.latency.lock().unwrap()
     }
     pub fn viewer_connected(&self) -> usize {
         self.viewers.fetch_add(1, Ordering::Relaxed) + 1
@@ -177,6 +216,8 @@ impl Stats {
             frames_encoded: self.frames_encoded.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
             uptime_secs: self.uptime().as_secs(),
+            encode_ms: self.latency().encode_ms,
+            frame_age_ms: self.latency().age_ms,
         }
     }
 }
@@ -194,6 +235,8 @@ pub struct StatsSnapshot {
     pub frames_encoded: u64,
     pub frames_dropped: u64,
     pub uptime_secs: u64,
+    pub encode_ms: f64,
+    pub frame_age_ms: f64,
 }
 
 #[cfg(test)]
@@ -265,6 +308,21 @@ mod tests {
         assert_eq!(s.snapshot().viewers, 0);
         s.mark_stopped();
         assert!(!s.snapshot().running);
+    }
+
+    #[test]
+    fn latency_ema_tracks_samples() {
+        let mut ema = LatencyEma::default();
+        assert_eq!(ema.encode_ms, 0.0);
+        ema.record(Duration::from_millis(100), Duration::from_millis(120));
+        assert_eq!(ema.encode_ms, 100.0);
+        assert_eq!(ema.age_ms, 120.0);
+        // Converges toward new samples without jumping instantly.
+        for _ in 0..30 {
+            ema.record(Duration::from_millis(20), Duration::from_millis(25));
+        }
+        assert!(ema.encode_ms < 30.0 && ema.encode_ms > 19.0, "{}", ema.encode_ms);
+        assert_eq!(ema.samples, 31);
     }
 
     #[test]

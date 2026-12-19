@@ -5,7 +5,7 @@
 
 use crate::config::{Preset, SourceKind};
 use crate::encode::encode_frame;
-use crate::pipeline::{scaled_dims, Frame, LatencyQueue};
+use crate::pipeline::{adaptive_box, scaled_dims, Frame, LatencyQueue};
 use crate::server::AppState;
 use crate::source::{frame_interval, make_source};
 use crate::stats::Stats;
@@ -51,7 +51,12 @@ pub fn spawn_pipeline(
             let _ = note_tx.send(fallback_note);
             let mut queue: LatencyQueue<Frame> = LatencyQueue::new(2);
             let interval = frame_interval(preset.fps);
+            let interval_ms = interval.as_secs_f64() * 1000.0;
             let mut failures: u32 = 0;
+            // Adaptive encode box: starts at the preset, steps down if
+            // encoding cannot keep up with the frame interval.
+            let (mut box_w, mut box_h) = (preset.width, preset.height);
+            let mut since_step: u64 = 0;
 
             while !stop_thread.load(Ordering::Relaxed) {
                 let cycle_start = Instant::now();
@@ -63,17 +68,30 @@ pub fn spawn_pipeline(
                             stats.inc_dropped(1);
                         }
                         if let Some(frame) = queue.pop() {
-                            let (tw, th) = scaled_dims(frame.width, frame.height, preset.width, preset.height);
+                            let (tw, th) = scaled_dims(frame.width, frame.height, box_w, box_h);
                             stats.width.store(tw, Ordering::Relaxed);
                             stats.height.store(th, Ordering::Relaxed);
-                            match encode_frame(&frame, preset.width, preset.height, preset.jpeg_quality) {
+                            let enc_start = Instant::now();
+                            match encode_frame(&frame, box_w, box_h, preset.jpeg_quality) {
                                 Ok(bytes) => {
                                     let len = bytes.len();
-                                    // Only count as encoded when at least the
-                                    // stats/hub path is live; publishing with
-                                    // zero viewers is near-free (broadcast send).
                                     state.publish(bytes);
                                     stats.record_encoded(len);
+                                    stats.record_latency(enc_start.elapsed(), frame.captured_at.elapsed());
+                                    // Adaptive resolution: sustained slow
+                                    // encodes shrink the box (floor 360p)
+                                    // instead of drifting seconds behind.
+                                    since_step += 1;
+                                    let ema = stats.latency().encode_ms;
+                                    let (nw, nh) = adaptive_box(box_w, box_h, ema, interval_ms, since_step);
+                                    if (nw, nh) != (box_w, box_h) {
+                                        tracing::warn!(
+                                            "encode too slow ({ema:.0}ms > 2x interval): stepping down {box_w}x{box_h} -> {nw}x{nh}"
+                                        );
+                                        box_w = nw;
+                                        box_h = nh;
+                                        since_step = 0;
+                                    }
                                 }
                                 Err(e) => {
                                     tracing::warn!("encode failed: {e}");

@@ -213,6 +213,10 @@ pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
         ),
         format!("Bitrate: ~{} kbps", s.bitrate_kbps),
         format!(
+            "Encode: {:.1} ms/frame, frame age: {:.1} ms (capture->publish)",
+            s.encode_ms, s.frame_age_ms
+        ),
+        format!(
             "Frames: {} captured, {} encoded, {} dropped",
             s.frames_captured, s.frames_encoded, s.frames_dropped
         ),
@@ -321,6 +325,8 @@ mod tests {
             frames_encoded: 880,
             frames_dropped: 20,
             uptime_secs: 31,
+            encode_ms: 12.0,
+            frame_age_ms: 45.0,
         }
     }
 

@@ -11,8 +11,10 @@
   #stats{color:#8b98a9;font-size:13px;font-variant-numeric:tabular-nums}
   button{background:#1f6feb;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer}
   button:hover{background:#388bfd}
-  #wrap{height:calc(100% - 45px);display:flex;align-items:center;justify-content:center}
-  /* MJPEG transport (today) renders into <img>; Phase-1 WebRTC uses <video id=screenWE> */
+  #wrap{height:calc(100% - 45px);display:flex;align-items:center;justify-content:center;position:relative}
+  /* Low-latency path: <canvas> fed by createImageBitmap, latest-frame-wins.
+     Fallback (no createImageBitmap): <img>. Phase-1 WebRTC uses <video id=screenWE>. */
+  #screenC{max-width:100%;max-height:100%;object-fit:contain;background:#000}
   #screen{max-width:100%;max-height:100%;object-fit:contain;background:#000}
   #status{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#8b98a9;text-align:center}
 </style>
@@ -27,26 +29,59 @@
 </div>
 <div id="wrap">
   <div id="status">Connecting to host…</div>
+  <canvas id="screenC" hidden></canvas>
   <img id="screen" alt="Live screen share" hidden>
   <!-- Phase 1: <video id="screenWE" autoplay playsinline muted hidden></video> -->
 </div>
 <script>
 (function () {
+  var canvas = document.getElementById('screenC');
+  var ctx = canvas.getContext('2d');
   var img = document.getElementById('screen');
   var statsEl = document.getElementById('stats');
   var statusEl = document.getElementById('status');
   var reconnectBtn = document.getElementById('reconnect');
   var pin = new URLSearchParams(location.search).get('pin') || sessionStorage.getItem('sc-pin') || '';
+  var useBitmap = typeof window.createImageBitmap === 'function';
 
-  // Try WebRTC first when the host reports readiness (Phase 1 transport);
-  // MJPEG-over-WebSocket is the always-available fallback.
-  var ws = null, retryMs = 1000, frames = 0, fpsTimer = setInterval(tickFps, 1000);
-  var lastUrl = null;
+  var ws = null, retryMs = 1000;
+  // Latest-wins decode pipeline: at most ONE bitmap decode in flight and
+  // ONE pending frame. Anything superseded is dropped, never queued —
+  // this is what keeps browser-side latency bounded (the classic
+  // <img> MJPEG failure mode is an ever-growing decode queue).
+  var busy = false, pending = null;
+  var arrived = 0, presented = 0, droppedClient = 0, lastPresented = 0, shownFps = 0;
+  var serverStats = null;
 
-  function tickFps() {
-    if (frames > 0) statsEl.textContent = frames + ' fps' + (statsEl.dataset.extra || '');
-    frames = 0;
+  function pump() {
+    if (busy || !pending || !useBitmap) return;
+    var blob = pending; pending = null; busy = true;
+    createImageBitmap(blob).then(function (bmp) {
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width; canvas.height = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      if (bmp.close) bmp.close();
+      presented++; busy = false; pump();
+    }).catch(function () { busy = false; pump(); });
   }
+
+  setInterval(function () {
+    shownFps = presented - lastPresented; lastPresented = presented;
+    var s = serverStats;
+    statsEl.textContent = shownFps + ' fps shown · ' + arrived + ' arrived · ' +
+      droppedClient + ' dropped here' +
+      (s ? ' · ' + s.width + '×' + s.height + ' · enc ' + (+s.encode_ms).toFixed(0) +
+            'ms · age ' + (+s.frame_age_ms).toFixed(0) + 'ms · ' + s.bitrate_kbps + ' kbps' : '');
+  }, 1000);
+
+  // Poll host stats (encode time / frame age) so latency problems are visible.
+  setInterval(function () {
+    fetch('/stats').then(function (r) { return r.json(); })
+      .then(function (j) { serverStats = j; }).catch(function () {});
+  }, 1000);
+
+  var lastUrl = null;
   function connect() {
     var proto = location.protocol === 'https:' ? 'wss' : 'ws';
     var url = proto + '://' + location.host + '/ws' + (pin ? '?pin=' + encodeURIComponent(pin) : '');
@@ -58,28 +93,31 @@
         try {
           var m = JSON.parse(ev.data);
           if (m.type === 'hello') {
-            img.hidden = false; statusEl.hidden = true;
-            statsEl.dataset.extra = ' · ' + m.width + '×' + m.height + ' · ' + m.transport;
-          } else if (m.type === 'stats') {
-            statsEl.dataset.extra = ' · ' + m.width + '×' + m.height +
-              ' · ' + m.bitrate_kbps + ' kbps · ' + m.viewers + ' viewers';
+            statusEl.hidden = true;
+            if (useBitmap) { canvas.hidden = false; } else { img.hidden = false; }
           } else if (m.type === 'error') {
             statusEl.hidden = false; statusEl.textContent = m.message;
           }
         } catch (e) { /* ignore non-JSON text */ }
         return;
       }
-      // Binary frame = one JPEG, MJPEG transport.
-      var blob = new Blob([ev.data], { type: 'image/jpeg' });
-      var u = URL.createObjectURL(blob);
-      img.src = u;
-      if (lastUrl) URL.revokeObjectURL(lastUrl);
-      lastUrl = u;
-      frames++;
+      arrived++;
+      if (useBitmap) {
+        if (pending) droppedClient++;       // superseded before decode: drop it
+        pending = new Blob([ev.data], { type: 'image/jpeg' });
+        pump();
+      } else {
+        var u = URL.createObjectURL(new Blob([ev.data], { type: 'image/jpeg' }));
+        img.src = u;
+        if (lastUrl) URL.revokeObjectURL(lastUrl);
+        lastUrl = u;
+        presented++;
+      }
     };
     ws.onclose = function () {
       statusEl.hidden = false; statusEl.textContent = 'Connection lost — retrying…';
       reconnectBtn.hidden = false;
+      pending = null; busy = false;
       setTimeout(connect, retryMs);
       retryMs = Math.min(retryMs * 2, 10000);
     };
@@ -91,10 +129,6 @@
     if (document.fullscreenElement) document.exitFullscreen();
     else if (el.requestFullscreen) el.requestFullscreen();
   };
-  if (!pin && new URLSearchParams(location.search).has('pin') === false) {
-    // No PIN configured by host normally: just connect. If host requires
-    // one and rejects us, the error message above tells the user to add ?pin=NNNN.
-  }
   connect();
 })();
 </script>
