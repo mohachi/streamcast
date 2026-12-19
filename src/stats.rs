@@ -103,6 +103,7 @@ pub struct Stats {
     pub frames_dropped: AtomicU64,
     pub bytes_encoded: AtomicU64,
     pub viewers: AtomicUsize,
+    pub webrtc_viewers: AtomicUsize,
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub target_fps: AtomicU32,
@@ -126,6 +127,7 @@ impl Stats {
             frames_dropped: AtomicU64::new(0),
             bytes_encoded: AtomicU64::new(0),
             viewers: AtomicUsize::new(0),
+            webrtc_viewers: AtomicUsize::new(0),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             target_fps: AtomicU32::new(0),
@@ -145,6 +147,7 @@ impl Stats {
     pub fn mark_stopped(&self) {
         self.running.store(false, Ordering::Relaxed);
         self.viewers.store(0, Ordering::Relaxed);
+        self.webrtc_viewers.store(0, Ordering::Relaxed);
     }
     pub fn inc_captured(&self) {
         self.frames_captured.fetch_add(1, Ordering::Relaxed);
@@ -165,6 +168,24 @@ impl Stats {
     }
     pub fn viewer_connected(&self) -> usize {
         self.viewers.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    pub fn webrtc_viewer_connected(&self) -> usize {
+        self.webrtc_viewers.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    pub fn webrtc_viewer_disconnected(&self) {
+        loop {
+            let cur = self.webrtc_viewers.load(Ordering::Relaxed);
+            if cur == 0 {
+                break;
+            }
+            if self
+                .webrtc_viewers
+                .compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
     pub fn viewer_disconnected(&self) {
         // fetch_sub wraps at 0 if unbalanced; guard with a load check loop.
@@ -207,6 +228,7 @@ impl Stats {
         StatsSnapshot {
             running: self.running.load(Ordering::Relaxed),
             viewers: self.viewers.load(Ordering::Relaxed),
+            webrtc_viewers: self.webrtc_viewers.load(Ordering::Relaxed),
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
             target_fps: self.target_fps.load(Ordering::Relaxed),
@@ -226,6 +248,7 @@ impl Stats {
 pub struct StatsSnapshot {
     pub running: bool,
     pub viewers: usize,
+    pub webrtc_viewers: usize,
     pub width: u32,
     pub height: u32,
     pub target_fps: u32,

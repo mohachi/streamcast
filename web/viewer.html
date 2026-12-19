@@ -16,6 +16,7 @@
      Fallback (no createImageBitmap): <img>. Phase-1 WebRTC uses <video id=screenWE>. */
   #screenC{max-width:100%;max-height:100%;object-fit:contain;background:#000}
   #screen{max-width:100%;max-height:100%;object-fit:contain;background:#000}
+  #screenWE{max-width:100%;max-height:100%;object-fit:contain;background:#000}
   #status{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#8b98a9;text-align:center}
 </style>
 </head>
@@ -31,13 +32,14 @@
   <div id="status">Connecting to host…</div>
   <canvas id="screenC" hidden></canvas>
   <img id="screen" alt="Live screen share" hidden>
-  <!-- Phase 1: <video id="screenWE" autoplay playsinline muted hidden></video> -->
+  <video id="screenWE" autoplay playsinline muted hidden></video>
 </div>
 <script>
 (function () {
   var canvas = document.getElementById('screenC');
   var ctx = canvas.getContext('2d');
   var img = document.getElementById('screen');
+  var video = document.getElementById('screenWE');
   var statsEl = document.getElementById('stats');
   var statusEl = document.getElementById('status');
   var reconnectBtn = document.getElementById('reconnect');
@@ -66,8 +68,69 @@
     }).catch(function () { busy = false; pump(); });
   }
 
+  // ---- WebRTC (preferred when host offers it; MJPEG below is fallback) ----
+  var pc = null, webrtcStarted = false, webrtcFailed = false, webrtcActive = false;
+  var webrtcStatsText = '';
+
+  function fallbackToMjpeg(reason) {
+    if (webrtcFailed) return;
+    webrtcFailed = true; webrtcActive = false;
+    if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+    video.hidden = true; video.srcObject = null;
+    if (useBitmap) { canvas.hidden = false; } else { img.hidden = false; }
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'fallback_mjpeg' }));
+    statsEl.textContent = 'WebRTC unavailable (' + reason + ') — MJPEG fallback';
+  }
+
+  function startWebRTC() {
+    if (webrtcStarted || webrtcFailed) return;
+    webrtcStarted = true;
+    try {
+      pc = new RTCPeerConnection({ iceServers: [] });
+    } catch (e) { fallbackToMjpeg('unsupported'); return; }
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.ontrack = function (ev) {
+      video.srcObject = ev.streams[0];
+      video.hidden = false; canvas.hidden = true; img.hidden = true;
+      statusEl.hidden = true; webrtcActive = true;
+    };
+    pc.onicecandidate = function (ev) {
+      if (ev.candidate && ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'ice_candidate', candidate: ev.candidate.candidate }));
+      }
+    };
+    pc.onconnectionstatechange = function () {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        fallbackToMjpeg('connection ' + pc.connectionState);
+      }
+    };
+    pc.createOffer().then(function (offer) {
+      return pc.setLocalDescription(offer);
+    }).then(function () {
+      ws.send(JSON.stringify({ type: 'webrtc_offer', sdp: pc.localDescription.sdp }));
+    }).catch(function () { fallbackToMjpeg('offer'); });
+    setTimeout(function () {
+      if (pc && (pc.connectionState === 'new' || pc.connectionState === 'failed')) {
+        fallbackToMjpeg('connect timeout');
+      }
+    }, 10000);
+  }
+
   setInterval(function () {
     shownFps = presented - lastPresented; lastPresented = presented;
+    if (webrtcActive && pc) {
+      pc.getStats().then(function (report) {
+        report.forEach(function (st) {
+          if (st.type === 'inbound-rtp' && st.kind === 'video') {
+            var mbps = st.bytesReceived ? (st.bytesReceived * 8 / 1000000).toFixed(2) : '?';
+            webrtcStatsText = 'WebRTC · ' + (st.framesPerSecond || '?') + ' fps · ' +
+              mbps + ' Mbps · ' + (st.framesDecoded || 0) + ' frames · jitter ' +
+              (st.jitter ? (st.jitter * 1000).toFixed(0) + 'ms' : '?');
+          }
+        });
+      }).catch(function () {});
+      if (webrtcStatsText) { statsEl.textContent = webrtcStatsText; return; }
+    }
     var s = serverStats;
     statsEl.textContent = shownFps + ' fps shown · ' + arrived + ' arrived · ' +
       droppedClient + ' dropped here' +
@@ -95,6 +158,12 @@
           if (m.type === 'hello') {
             statusEl.hidden = true;
             if (useBitmap) { canvas.hidden = false; } else { img.hidden = false; }
+            if (m.webrtc_ready) startWebRTC();
+          } else if (m.type === 'webrtc_answer') {
+            if (pc) pc.setRemoteDescription({ type: 'answer', sdp: m.sdp })
+              .catch(function () { fallbackToMjpeg('answer'); });
+          } else if (m.type === 'ice_candidate') {
+            if (pc && m.candidate) pc.addIceCandidate({ candidate: m.candidate }).catch(function () {});
           } else if (m.type === 'error') {
             statusEl.hidden = false; statusEl.textContent = m.message;
           }
@@ -118,6 +187,9 @@
       statusEl.hidden = false; statusEl.textContent = 'Connection lost — retrying…';
       reconnectBtn.hidden = false;
       pending = null; busy = false;
+      webrtcStarted = false; webrtcFailed = false; webrtcActive = false;
+      if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+      video.hidden = true; video.srcObject = null;
       setTimeout(connect, retryMs);
       retryMs = Math.min(retryMs * 2, 10000);
     };

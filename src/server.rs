@@ -29,13 +29,39 @@ pub struct AppState {
     pub preset: Preset,
     pub pin: Option<String>,
     pub join_url: String,
-    pub webrtc_ready: bool,
+    #[cfg(feature = "webrtc")]
+    pub webrtc: Option<Arc<crate::webrtc_hub::WebrtcHub>>,
 }
 
 impl AppState {
     pub fn new(stats: Arc<Stats>, preset: Preset, pin: Option<String>, join_url: String) -> Self {
         let (tx, _) = broadcast::channel(HUB_CAPACITY);
-        Self { tx, stats, preset, pin, join_url, webrtc_ready: false }
+        Self {
+            tx,
+            stats,
+            preset,
+            pin,
+            join_url,
+            #[cfg(feature = "webrtc")]
+            webrtc: None,
+        }
+    }
+
+    #[cfg(feature = "webrtc")]
+    pub fn with_webrtc(mut self, hub: Option<Arc<crate::webrtc_hub::WebrtcHub>>) -> Self {
+        self.webrtc = hub;
+        self
+    }
+
+    pub fn webrtc_ready(&self) -> bool {
+        #[cfg(feature = "webrtc")]
+        {
+            self.webrtc.is_some()
+        }
+        #[cfg(not(feature = "webrtc"))]
+        {
+            false
+        }
     }
     /// Publish one encoded frame to all viewers. Returns listener count.
     pub fn publish(&self, frame: Vec<u8>) -> usize {
@@ -76,6 +102,8 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
         "width": snap.width, "height": snap.height,
         "fps": snap.fps, "bitrate_kbps": snap.bitrate_kbps,
         "transport": "mjpeg-ws",
+        "webrtc_ready": s.webrtc_ready(),
+        "webrtc_viewers": snap.webrtc_viewers,
     }))
 }
 
@@ -93,6 +121,8 @@ async fn stats_json(State(s): State<AppState>) -> Json<Value> {
         "uptime_secs": snap.uptime_secs,
         "encode_ms": snap.encode_ms,
         "frame_age_ms": snap.frame_age_ms,
+        "webrtc_ready": s.webrtc_ready(),
+        "webrtc_viewers": snap.webrtc_viewers,
     }))
 }
 
@@ -118,19 +148,30 @@ async fn ws_upgrade(
         .into_response()
 }
 
+static NEXT_VIEWER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 async fn handle_socket(socket: WebSocket, state: AppState) {
     use futures_util::{SinkExt, StreamExt};
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.tx.subscribe();
     state.stats.viewer_connected();
+    let viewer_id = NEXT_VIEWER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // MJPEG binary frames flow until this viewer negotiates WebRTC;
+    // then we stop wasting bandwidth on JPEGs it no longer displays.
+    let mut mjpeg_on = true;
+    let mut webrtc_active = false;
 
     let hello = ServerMsg::Hello {
         viewers: state.stats.snapshot().viewers,
         width: state.preset.width,
         height: state.preset.height,
         fps: state.preset.fps,
-        transport: "mjpeg-ws".to_string(),
-        webrtc_ready: state.webrtc_ready,
+        transport: if state.webrtc_ready() {
+            "mjpeg-ws+webrtc".to_string()
+        } else {
+            "mjpeg-ws".to_string()
+        },
+        webrtc_ready: state.webrtc_ready(),
     };
     let _ = sender
         .send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
@@ -159,9 +200,59 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 };
                                 let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
                             }
-                            Ok(ClientMsg::WebrtcOffer { .. }) | Ok(ClientMsg::WebrtcAnswer { .. }) | Ok(ClientMsg::IceCandidate { .. }) => {
-                                let msg = ServerMsg::Error { message: "WebRTC transport arrives in Phase 1; MJPEG streaming is live above".into() };
-                                let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
+                            Ok(ClientMsg::WebrtcOffer { sdp }) => {
+                                #[cfg(feature = "webrtc")]
+                                {
+                                    match &state.webrtc {
+                                        Some(hub) => {
+                                            match hub.handle_offer(viewer_id, sdp).await {
+                                                Ok(answer_sdp) => {
+                                                    mjpeg_on = false;
+                                                    webrtc_active = true;
+                                                    let msg = ServerMsg::WebrtcAnswer { sdp: answer_sdp };
+                                                    let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
+                                                }
+                                                Err(e) => {
+                                                    let msg = ServerMsg::Error { message: format!("webrtc handshake failed: {e} (MJPEG continues)") };
+                                                    let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            let msg = ServerMsg::Error { message: "webrtc not available on this server (MJPEG continues)".into() };
+                                            let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "webrtc"))]
+                                {
+                                    let _ = sdp;
+                                    let msg = ServerMsg::Error { message: "webrtc disabled in this build (MJPEG continues)".into() };
+                                    let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
+                                }
+                            }
+                            Ok(ClientMsg::IceCandidate { candidate }) => {
+                                #[cfg(feature = "webrtc")]
+                                if let Some(hub) = &state.webrtc {
+                                    if let Err(e) = hub.add_ice_candidate(viewer_id, candidate).await {
+                                        tracing::debug!("add_ice_candidate viewer {viewer_id}: {e}");
+                                    }
+                                }
+                                #[cfg(not(feature = "webrtc"))]
+                                let _ = candidate;
+                            }
+                            Ok(ClientMsg::FallbackMjpeg) => {
+                                mjpeg_on = true;
+                                if webrtc_active {
+                                    webrtc_active = false;
+                                    #[cfg(feature = "webrtc")]
+                                    if let Some(hub) = &state.webrtc {
+                                        hub.remove_viewer(viewer_id).await;
+                                    }
+                                }
+                            }
+                            Ok(ClientMsg::WebrtcAnswer { .. }) => {
+                                // We are the answerer; clients never send answers.
                             }
                             Ok(ClientMsg::SetQuality { .. }) => {
                                 // Per-viewer quality lands with WebRTC; today the
@@ -181,7 +272,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             frame = rx.recv() => {
                 match frame {
                     Ok(bytes) => {
-                        if sender.send(Message::Binary((*bytes).clone().into())).await.is_err() {
+                        if mjpeg_on
+                            && sender.send(Message::Binary((*bytes).clone().into())).await.is_err()
+                        {
                             break;
                         }
                     }
@@ -194,6 +287,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 }
             }
         }
+    }
+    #[cfg(feature = "webrtc")]
+    if let Some(hub) = &state.webrtc {
+        hub.remove_viewer(viewer_id).await;
     }
     state.stats.viewer_disconnected();
     tracing::debug!("viewer disconnected ({} remain)", state.stats.snapshot().viewers);

@@ -16,6 +16,8 @@ pub enum ClientMsg {
     /// Viewer prefers a JPEG quality (100 = best, bigger frames).
     /// Honoured loosely today; per-viewer quality lands with WebRTC.
     SetQuality { quality: u8 },
+    /// Viewer gives up on WebRTC and wants MJPEG frames again.
+    FallbackMjpeg,
     // --- Phase 1 (WebRTC via str0m): reserved, parsed today. ---
     WebrtcOffer { sdp: String },
     WebrtcAnswer { sdp: String },
@@ -62,6 +64,7 @@ mod tests {
             ClientMsg::RequestStats,
             ClientMsg::Ping,
             ClientMsg::SetQuality { quality: 80 },
+            ClientMsg::FallbackMjpeg,
             ClientMsg::WebrtcOffer { sdp: "v=0\r\n...".into() },
             ClientMsg::WebrtcAnswer { sdp: "v=0\r\n...".into() },
             ClientMsg::IceCandidate { candidate: "candidate:1 1 udp".into() },

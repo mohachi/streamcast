@@ -155,3 +155,184 @@ async fn pin_required_for_ws_when_configured() {
         .unwrap();
     assert!(hello.to_string().contains("hello"));
 }
+
+/// Full WebRTC loopback: browser-style client PC negotiates through the
+/// WS signaling against the synthetic pipeline and must receive RTP.
+#[cfg(feature = "webrtc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webrtc_viewer_receives_rtp_from_synthetic_source() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    use webrtc::peer_connection::{
+        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+    };
+
+    // --- server with pipeline + webrtc hub ---
+    let stats = Arc::new(Stats::new());
+    let hub = streamcast::webrtc_hub::WebrtcHub::new(
+        tokio::runtime::Handle::current(),
+        Arc::clone(&stats),
+    )
+    .expect("webrtc hub");
+    let hub_for_assert = Arc::clone(&hub);
+    let state = AppState::new(
+        Arc::clone(&stats),
+        PRESETS[3],
+        None,
+        "http://127.0.0.1:0/".into(),
+    )
+    .with_webrtc(Some(hub));
+    let _pipeline = spawn_pipeline(state.clone(), PRESETS[3], SourceKind::Synthetic);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    // --- signaling socket (also carries MJPEG until webrtc negotiates) ---
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("ws connect");
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("hello timeout")
+        .unwrap()
+        .unwrap();
+    assert!(hello.to_string().contains("\"webrtc_ready\":true"), "hello: {hello}");
+
+    // --- client peer connection ---
+    #[derive(Clone)]
+    struct ClientHandler {
+        gather_tx: webrtc::runtime::Sender<()>,
+        packets: Arc<AtomicU64>,
+        bytes: Arc<AtomicU64>,
+    }
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for ClientHandler {
+        async fn on_ice_gathering_state_change(&self, s: RTCIceGatheringState) {
+            if s == RTCIceGatheringState::Complete {
+                let _ = self.gather_tx.try_send(());
+            }
+        }
+        async fn on_track(&self, track: Arc<dyn webrtc::media_stream::track_remote::TrackRemote>) {
+            let packets = Arc::clone(&self.packets);
+            let bytes = Arc::clone(&self.bytes);
+            tokio::spawn(async move {
+                use webrtc::media_stream::track_remote::TrackRemoteEvent;
+                while let Some(evt) = track.poll().await {
+                    if let TrackRemoteEvent::OnRtpPacket(pkt) = evt {
+                        packets.fetch_add(1, Ordering::Relaxed);
+                        bytes.fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    }
+
+    let packets = Arc::new(AtomicU64::new(0));
+    let bytes = Arc::new(AtomicU64::new(0));
+    let (gather_tx, mut gather_rx) = webrtc::runtime::channel::<()>(1);
+    let handler = Arc::new(ClientHandler {
+        gather_tx,
+        packets: Arc::clone(&packets),
+        bytes: Arc::clone(&bytes),
+    });
+
+    let mut engine = rtc::peer_connection::configuration::media_engine::MediaEngine::default();
+    engine.register_default_codecs().expect("codecs");
+    let registry = rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors(
+        rtc::interceptor::Registry::new(),
+        &mut engine,
+    )
+    .expect("interceptors");
+    let config = rtc::peer_connection::configuration::RTCConfigurationBuilder::new().build();
+    let pc: Arc<dyn PeerConnection> = Arc::new(
+        PeerConnectionBuilder::new()
+            .with_configuration(config)
+            .with_media_engine(engine)
+            .with_interceptor_registry(registry)
+            .with_handler(handler)
+            .with_runtime(webrtc::runtime::default_runtime().expect("runtime"))
+            .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+            .build()
+            .await
+            .expect("client pc"),
+    );
+
+    pc.add_transceiver_from_kind(
+        rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Video,
+        Some(rtc::rtp_transceiver::RTCRtpTransceiverInit {
+            direction: rtc::rtp_transceiver::RTCRtpTransceiverDirection::Recvonly,
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("transceiver");
+
+    let offer = pc.create_offer(None).await.expect("create offer");
+    pc.set_local_description(offer).await.expect("set local");
+    tokio::time::timeout(Duration::from_secs(5), gather_rx.recv())
+        .await
+        .expect("gather timeout");
+    let local = pc.local_description().await.expect("local desc");
+
+    // --- exchange signaling over WS ---
+    ws.send(WsMsg::Text(
+        serde_json::json!({ "type": "webrtc_offer", "sdp": local.sdp })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send offer");
+
+    let answer_sdp = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMsg::Text(t))) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+                    if v.get("type").and_then(|x| x.as_str()) == Some("webrtc_answer") {
+                        return v["sdp"].as_str().unwrap_or_default().to_string();
+                    }
+                    if v.get("type").and_then(|x| x.as_str()) == Some("error") {
+                        panic!("server error during webrtc handshake: {t}");
+                    }
+                }
+                Some(Ok(_)) => continue, // MJPEG binary frames may interleave
+                other => panic!("ws ended during handshake: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("answer within 15s");
+    assert!(answer_sdp.contains("m=video"), "answer has video: {answer_sdp:.200}");
+
+    pc.set_remote_description(
+        rtc::peer_connection::sdp::RTCSessionDescription::answer(answer_sdp)
+            .expect("parse answer"),
+    )
+    .await
+    .expect("set remote answer");
+
+    // --- RTP must flow ---
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while bytes.load(Ordering::Relaxed) <= 1000 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no RTP packets received within 20s (bytes={}) server_stats={:?} hub_viewers={}",
+            bytes.load(Ordering::Relaxed),
+            stats.snapshot(),
+            hub_for_assert.viewer_count()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let npk = packets.load(Ordering::Relaxed);
+    let nbytes = bytes.load(Ordering::Relaxed);
+    assert!(npk > 0 && nbytes > 1000, "packets={npk} bytes={nbytes}");
+    assert!(stats.snapshot().webrtc_viewers >= 1, "server counted webrtc viewer");
+
+    let _ = pc.close().await;
+    drop(_pipeline);
+    server_task.abort();
+}

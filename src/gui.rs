@@ -206,7 +206,7 @@ impl App {
 pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
     vec![
         format!("State: {}", if s.running { "LIVE" } else { "idle" }),
-        format!("Viewers: {}", s.viewers),
+        format!("Viewers: {} ({} via WebRTC)", s.viewers, s.webrtc_viewers),
         format!(
             "{}x{} @ {:.1} fps (target {} fps)",
             s.width, s.height, s.fps, s.target_fps
@@ -245,6 +245,15 @@ fn worker(cfg: &StreamCfg) -> impl iced::futures::Stream<Item = Message> {
             url = format!("{url}/?pin={pin}");
         }
         let state = AppState::new(Arc::clone(&stats), preset, cfg.pin.clone(), url.clone());
+        #[cfg(feature = "webrtc")]
+        let state = state.with_webrtc(
+            streamcast::webrtc_hub::WebrtcHub::new(
+                tokio::runtime::Handle::current(),
+                Arc::clone(&stats),
+            )
+            .map_err(|e| tracing::warn!("webrtc disabled: {e}"))
+            .ok(),
+        );
         let pipeline = spawn_pipeline(state.clone(), preset, cfg.source);
         if let Some(note) = &pipeline.fallback_note {
             let _ = output.send(Message::Note(note.clone())).await;
@@ -316,6 +325,7 @@ mod tests {
         StatsSnapshot {
             running: true,
             viewers: 3,
+            webrtc_viewers: 2,
             width: 1280,
             height: 720,
             target_fps: 30,

@@ -4,7 +4,7 @@
 //! stops the capture thread promptly.
 
 use crate::config::{Preset, SourceKind};
-use crate::encode::encode_frame;
+use crate::encode::{jpeg_encode, resize_to_fit};
 use crate::pipeline::{adaptive_box, scaled_dims, Frame, LatencyQueue};
 use crate::server::AppState;
 use crate::source::{frame_interval, make_source};
@@ -64,6 +64,8 @@ pub fn spawn_pipeline(
             // encoding cannot keep up with the frame interval.
             let (mut box_w, mut box_h) = (preset.width, preset.height);
             let mut since_step: u64 = 0;
+            #[cfg(feature = "webrtc")]
+            let mut h264_enc: Option<crate::h264::H264Encoder> = None;
 
             while !stop_thread.load(Ordering::Relaxed) {
                 let cycle_start = Instant::now();
@@ -78,12 +80,50 @@ pub fn spawn_pipeline(
                             let (tw, th) = scaled_dims(frame.width, frame.height, box_w, box_h);
                             stats.width.store(tw, Ordering::Relaxed);
                             stats.height.store(th, Ordering::Relaxed);
+                            let resized = resize_to_fit(&frame, box_w, box_h);
                             let enc_start = Instant::now();
-                            match encode_frame(&frame, box_w, box_h, preset.jpeg_quality) {
+                            match jpeg_encode(&resized, preset.jpeg_quality) {
                                 Ok(bytes) => {
                                     let len = bytes.len();
                                     state.publish(bytes);
                                     stats.record_encoded(len);
+                                    // WebRTC path: H.264-encode the same
+                                    // resized frame only while a WebRTC
+                                    // viewer is connected (zero cost idle).
+                                    #[cfg(feature = "webrtc")]
+                                    if let Some(hub) = &state.webrtc {
+                                        if hub.viewer_count() > 0 {
+                                            let force = hub.take_keyframe_request();
+                                            if h264_enc
+                                                .as_ref()
+                                                .map_or(true, |e| e.width != tw || e.height != th)
+                                            {
+                                                h264_enc = crate::h264::H264Encoder::new(
+                                                    tw, th, preset.fps, preset.bitrate_kbps,
+                                                )
+                                                .map(Some)
+                                                .unwrap_or_else(|e| {
+                                                    tracing::warn!("h264 encoder init failed: {e}");
+                                                    None
+                                                });
+                                            }
+                                            if let Some(enc) = h264_enc.as_mut() {
+                                                match enc.encode_frame(&resized.rgba, force) {
+                                                    Ok(au) if !au.is_empty() => {
+                                                        hub.publish_access_unit(
+                                                            &au,
+                                                            frame.captured_at,
+                                                            interval,
+                                                        );
+                                                    }
+                                                    Ok(_) => {}
+                                                    Err(e) => {
+                                                        tracing::debug!("h264 encode failed: {e}")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     stats.record_latency(enc_start.elapsed(), frame.captured_at.elapsed());
                                     // Adaptive resolution: sustained slow
                                     // encodes shrink the box (floor 360p)
@@ -159,6 +199,12 @@ pub async fn run_headless(
         url = format!("{url}/?pin={p}");
     }
     let state = AppState::new(Arc::clone(&stats), preset, pin, url.clone());
+    #[cfg(feature = "webrtc")]
+    let state = state.with_webrtc(
+        crate::webrtc_hub::WebrtcHub::new(tokio::runtime::Handle::current(), Arc::clone(&stats))
+            .map_err(|e| tracing::warn!("webrtc disabled: {e}"))
+            .ok(),
+    );
     let _pipeline = spawn_pipeline(state.clone(), preset, source_kind);
 
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
