@@ -3,7 +3,7 @@ name = "streamcast"
 version = "0.1.0"
 edition = "2021"
 description = "LAN screen streaming to browser viewers (Rust/Iced host, WebRTC planned)"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
