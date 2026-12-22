@@ -104,6 +104,10 @@ pub struct Stats {
     pub bytes_encoded: AtomicU64,
     pub viewers: AtomicUsize,
     pub webrtc_viewers: AtomicUsize,
+    pub audio_packets: AtomicU64,
+    pub audio_bytes: AtomicU64,
+    pub audio_enabled: AtomicBool,
+    encoder_label: Mutex<String>,
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub target_fps: AtomicU32,
@@ -128,6 +132,10 @@ impl Stats {
             bytes_encoded: AtomicU64::new(0),
             viewers: AtomicUsize::new(0),
             webrtc_viewers: AtomicUsize::new(0),
+            audio_packets: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
+            audio_enabled: AtomicBool::new(false),
+            encoder_label: Mutex::new(String::new()),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             target_fps: AtomicU32::new(0),
@@ -148,6 +156,7 @@ impl Stats {
         self.running.store(false, Ordering::Relaxed);
         self.viewers.store(0, Ordering::Relaxed);
         self.webrtc_viewers.store(0, Ordering::Relaxed);
+        self.audio_enabled.store(false, Ordering::Relaxed);
     }
     pub fn inc_captured(&self) {
         self.frames_captured.fetch_add(1, Ordering::Relaxed);
@@ -186,6 +195,19 @@ impl Stats {
                 break;
             }
         }
+    }
+    pub fn record_audio_packet(&self, bytes: usize) {
+        self.audio_packets.fetch_add(1, Ordering::Relaxed);
+        self.audio_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    pub fn set_audio_enabled(&self, on: bool) {
+        self.audio_enabled.store(on, Ordering::Relaxed);
+    }
+    pub fn set_encoder_label(&self, label: &str) {
+        *self.encoder_label.lock().unwrap() = label.to_string();
+    }
+    pub fn encoder_label(&self) -> String {
+        self.encoder_label.lock().unwrap().clone()
     }
     pub fn viewer_disconnected(&self) {
         // fetch_sub wraps at 0 if unbalanced; guard with a load check loop.
@@ -229,6 +251,10 @@ impl Stats {
             running: self.running.load(Ordering::Relaxed),
             viewers: self.viewers.load(Ordering::Relaxed),
             webrtc_viewers: self.webrtc_viewers.load(Ordering::Relaxed),
+            audio_packets: self.audio_packets.load(Ordering::Relaxed),
+            audio_bytes: self.audio_bytes.load(Ordering::Relaxed),
+            audio_enabled: self.audio_enabled.load(Ordering::Relaxed),
+            encoder_label: self.encoder_label(),
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
             target_fps: self.target_fps.load(Ordering::Relaxed),
@@ -249,6 +275,10 @@ pub struct StatsSnapshot {
     pub running: bool,
     pub viewers: usize,
     pub webrtc_viewers: usize,
+    pub audio_packets: u64,
+    pub audio_bytes: u64,
+    pub audio_enabled: bool,
+    pub encoder_label: String,
     pub width: u32,
     pub height: u32,
     pub target_fps: u32,

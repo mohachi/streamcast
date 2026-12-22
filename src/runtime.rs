@@ -1,9 +1,12 @@
 //! Pipeline wiring shared by headless mode and the Iced GUI:
-//! capture thread → latency queue → resize/JPEG → broadcast hub →
-//! Axum server. Dropping `PipelineHandle` (or the GUI subscription)
-//! stops the capture thread promptly.
+//! capture thread → latency queue → resize/JPEG (MJPEG) + H.264
+//! (WebRTC, software or VAAPI) → broadcast hubs → Axum server.
+//! A sibling audio thread (Phase 2) captures PCM, Opus-encodes it
+//! and publishes RTP packets to the WebRTC hub. Dropping
+//! `PipelineHandle` (or the GUI subscription) stops every thread
+//! promptly via the shared stop flag.
 
-use crate::config::{Preset, SourceKind};
+use crate::config::{AudioMode, EncoderKind, Preset, SourceKind};
 use crate::encode::{jpeg_encode, resize_to_fit};
 use crate::pipeline::{adaptive_box, scaled_dims, Frame, LatencyQueue};
 use crate::server::AppState;
@@ -12,6 +15,32 @@ use crate::stats::Stats;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Per-session pipeline options (Phase 2). Defaults are the
+/// no-audio, cursor-on, encoder-auto configuration used by tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineOpts {
+    pub show_cursor: bool,
+    pub audio: AudioMode,
+    pub encoder: EncoderKind,
+}
+
+impl Default for PipelineOpts {
+    fn default() -> Self {
+        Self { show_cursor: true, audio: AudioMode::Off, encoder: EncoderKind::Auto }
+    }
+}
+
+impl PipelineOpts {
+    /// Low-tier (per-viewer quality) geometry for a frame: half the
+    /// current encode box. Returns (box_w, box_h) for `resize_to_fit`.
+    fn low_box(box_w: u32, box_h: u32) -> (u32, u32) {
+        ((box_w / 2).max(2), (box_h / 2).max(2))
+    }
+    fn low_bitrate_kbps(preset_bitrate: u32) -> u32 {
+        (preset_bitrate / 4).max(100)
+    }
+}
 
 /// Owns the stop flag for the capture/encode thread. Drop = stop.
 ///
@@ -39,6 +68,7 @@ pub fn spawn_pipeline(
     state: AppState,
     preset: Preset,
     source_kind: SourceKind,
+    opts: PipelineOpts,
 ) -> PipelineHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -52,10 +82,127 @@ pub fn spawn_pipeline(
     let join = std::thread::Builder::new()
         .name("pipeline".into())
         .spawn(move || {
-            let (mut source, fallback_note) =
-                make_source(source_kind, preset.width, preset.height, Arc::clone(&stop_thread));
-            let _ = note_tx.send(fallback_note);
+            let (mut source, fallback_note) = make_source(
+                source_kind,
+                preset.width,
+                preset.height,
+                Arc::clone(&stop_thread),
+                opts.show_cursor,
+            );
             tracing::info!("pipeline started: source={} preset={}", source.label(), preset.name);
+
+            // --- Phase 2 audio thread (system/mic -> Opus -> hub) ---
+            // Created here so its fallback note can join the GUI note.
+            let mut audio_note: Option<String> = None;
+            #[cfg(feature = "webrtc")]
+            {
+                let hub_audio = state
+                    .webrtc
+                    .as_ref()
+                    .map(|h| h.is_audio_enabled())
+                    .unwrap_or(false);
+                if opts.audio.enabled() && hub_audio {
+                    let (audio_src, note) =
+                        crate::audio::make_audio_source(opts.audio, Arc::clone(&stop_thread));
+                    audio_note = note;
+                    if let Some(mut audio_src) = audio_src {
+                        let hub = Arc::clone(state.webrtc.as_ref().unwrap());
+                        let stop_audio = Arc::clone(&stop_thread);
+                        let stats_audio = Arc::clone(&stats);
+                        stats_audio.set_audio_enabled(true);
+                        std::thread::Builder::new()
+                            .name("audio-pipeline".into())
+                            .spawn(move || {
+                                let mut enc =
+                                    match crate::audio::OpusEncoder::new() {
+                                        Ok(e) => e,
+                                        Err(e) => {
+                                            tracing::warn!("opus encoder init failed: {e}");
+                                            return;
+                                        }
+                                    };
+                                tracing::info!("audio pipeline started: mode={}", opts.audio.label());
+                                let frame_dur = Duration::from_millis(crate::audio::FRAME_MS);
+                                let mut next = Instant::now();
+                                while !stop_audio.load(Ordering::Relaxed) {
+                                    match audio_src.next_block() {
+                                        Some(pcm) => {
+                                            // No viewers: skip the encode
+                                            // (packets would have nowhere
+                                            // to go), keep the pacing.
+                                            if hub.viewer_count() == 0 {
+                                                next += frame_dur;
+                                                let now = Instant::now();
+                                                if next > now {
+                                                    std::thread::sleep(next - now);
+                                                } else if now.duration_since(next) > Duration::from_secs(1) {
+                                                    // Pathological stall only (suspend):
+                                                    // resync rather than burst >1s of
+                                                    // stale blocks. Normal slips keep
+                                                    // the schedule so buffered blocks
+                                                    // catch up and cadence re-locks;
+                                                    // resetting on every slip (the old
+                                                    // `next = now`) permanently shifted
+                                                    // publish cadence vs sample cadence.
+                                                    next = now;
+                                                }
+                                                continue;
+                                            }
+                                            match enc.encode(&pcm) {
+                                                Ok(pkt) => {
+                                                    hub.publish_audio_packet(&pkt, Instant::now());
+                                                }
+                                                Err(e) => tracing::debug!("opus encode failed: {e}"),
+                                            }
+                                            // Pace to 20 ms frames. Real
+                                            // (parec) blocks already arrive
+                                            // in realtime; the tone source
+                                            // is instant and relies on this.
+                                            // Keep the schedule on slip (see
+                                            // the no-viewers branch): buffered
+                                            // blocks catch up in a burst and
+                                            // cadence re-locks, instead of the
+                                            // old reset permanently shifting
+                                            // publish times vs the 960-sample
+                                            // RTP increments. Only a >1s stall
+                                            // (e.g. suspend) resyncs.
+                                            next += frame_dur;
+                                            let now = Instant::now();
+                                            if next > now {
+                                                std::thread::sleep(next - now);
+                                            } else if now.duration_since(next) > Duration::from_secs(1) {
+                                                next = now;
+                                            }
+                                        }
+                                        None => std::thread::sleep(Duration::from_millis(10)),
+                                    }
+                                }
+                                tracing::info!("audio pipeline thread stopped");
+                            })
+                            .expect("spawn audio thread");
+                    }
+                } else if opts.audio.enabled() {
+                    audio_note = Some(format!(
+                        "audio mode '{}' requested but WebRTC hub has no audio track (WebRTC disabled?) — video-only",
+                        opts.audio.label()
+                    ));
+                }
+            }
+            #[cfg(not(feature = "webrtc"))]
+            if opts.audio.enabled() {
+                audio_note = Some(
+                    "audio requested but this build has no WebRTC feature — video-only".into(),
+                );
+            }
+
+            let combined_note = match (fallback_note, audio_note) {
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let _ = note_tx.send(combined_note);
+
             let mut queue: LatencyQueue<Frame> = LatencyQueue::new(2);
             let interval = frame_interval(preset.fps);
             let interval_ms = interval.as_secs_f64() * 1000.0;
@@ -64,8 +211,26 @@ pub fn spawn_pipeline(
             // encoding cannot keep up with the frame interval.
             let (mut box_w, mut box_h) = (preset.width, preset.height);
             let mut since_step: u64 = 0;
+            let mut prev_cap: Option<Instant> = None;
+            // Per-AU encoder timestamps of the last published AU per
+            // tier: an AU's RTP duration is the spacing between
+            // successive AUs' capture times. (The old code reused the
+            // current frame's delta for every AU in a batch, which
+            // systematically over-advanced media time when VAAPI
+            // returned bursts — measured as the pacer schedule
+            // drifting ~0.2ms/frame ahead of wall time.)
+            let mut prev_au_ts: Option<Instant> = None;
+            let mut prev_low_au_ts: Option<Instant> = None;
             #[cfg(feature = "webrtc")]
-            let mut h264_enc: Option<crate::h264::H264Encoder> = None;
+            let mut h264_enc: Option<crate::h264::VideoEncoder> = None;
+            #[cfg(feature = "webrtc")]
+            let mut h264_low_enc: Option<crate::h264::VideoEncoder> = None;
+            // VAAPI probe failures are cached: probing takes up to 2 s
+            // (ffmpeg startup), and adaptive step-downs recreate
+            // encoders — without this cache a driver-less machine
+            // would stall for 2 s on every resize.
+            #[cfg(feature = "webrtc")]
+            let mut hw_unavailable = false;
 
             while !stop_thread.load(Ordering::Relaxed) {
                 let cycle_start = Instant::now();
@@ -80,13 +245,57 @@ pub fn spawn_pipeline(
                             let (tw, th) = scaled_dims(frame.width, frame.height, box_w, box_h);
                             stats.width.store(tw, Ordering::Relaxed);
                             stats.height.store(th, Ordering::Relaxed);
-                            let resized = resize_to_fit(&frame, box_w, box_h);
+                            // Timing starts BEFORE any resize: the
+                            // adaptive step-down signal must include
+                            // resize cost (at 1080p it alone was ~50ms —
+                            // the old post-resize timing read 0.5ms and
+                            // the pipeline sat stuck at 17fps).
                             let enc_start = Instant::now();
-                            match jpeg_encode(&resized, preset.jpeg_quality) {
-                                Ok(bytes) => {
-                                    let len = bytes.len();
-                                    state.publish(bytes);
-                                    stats.record_encoded(len);
+                            // Honest RTP spacing: actual capture cadence,
+                            // not the preset interval (the rtc packetizer
+                            // only increments by the duration we pass, so
+                            // a fixed interval mis-times bursty captures
+                            // and inflates the browser jitter buffer).
+                            let rtp_dur = match prev_cap {
+                                Some(p) => frame
+                                    .captured_at
+                                    .duration_since(p)
+                                    .clamp(Duration::from_millis(1), Duration::from_millis(250)),
+                                None => interval,
+                            };
+                            prev_cap = Some(frame.captured_at);
+                            // JPEG only when someone consumes MJPEG. With
+                            // every viewer on WebRTC the encode-once JPEG
+                            // was pure waste (and polluted the adaptive
+                            // step-down signal).
+                            let need_jpeg = state.mjpeg_viewer_count() > 0;
+                            // CPU resize is now lazy: only MJPEG and the
+                            // software encoder need it. VAAPI scales on
+                            // GPU from the full capture frame.
+                            let mut resized: Option<Arc<Frame>> = None;
+                            let jpeg_ok = if need_jpeg {
+                                let r = Arc::new(resize_to_fit(&frame, box_w, box_h));
+                                resized = Some(Arc::clone(&r));
+                                match jpeg_encode(&r, preset.jpeg_quality) {
+                                    Ok(bytes) => {
+                                        let len = bytes.len();
+                                        state.publish(bytes);
+                                        // Raw resized frame for per-viewer
+                                        // MJPEG re-encodes at custom quality.
+                                        state.publish_frame(Arc::clone(&r));
+                                        stats.record_encoded(len);
+                                        true
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("encode failed: {e}");
+                                        stats.inc_dropped(1);
+                                        false
+                                    }
+                                }
+                            } else {
+                                true
+                            };
+                            if jpeg_ok {
                                     // WebRTC path: H.264-encode the same
                                     // resized frame only while a WebRTC
                                     // viewer is connected (zero cost idle).
@@ -94,31 +303,165 @@ pub fn spawn_pipeline(
                                     if let Some(hub) = &state.webrtc {
                                         if hub.viewer_count() > 0 {
                                             let force = hub.take_keyframe_request();
-                                            if h264_enc
-                                                .as_ref()
-                                                .map_or(true, |e| e.width != tw || e.height != th)
-                                            {
-                                                h264_enc = crate::h264::H264Encoder::new(
-                                                    tw, th, preset.fps, preset.bitrate_kbps,
-                                                )
-                                                .map(Some)
-                                                .unwrap_or_else(|e| {
-                                                    tracing::warn!("h264 encoder init failed: {e}");
-                                                    None
-                                                });
+                                            if h264_enc.as_ref().map_or(true, |e| {
+                                                e.width() != tw
+                                                    || e.height() != th
+                                                    || e.in_width() != frame.width
+                                                    || e.in_height() != frame.height
+                                            }) {
+                                                let kind = if hw_unavailable {
+                                                    EncoderKind::Software
+                                                } else {
+                                                    opts.encoder
+                                                };
+                                                let (enc, note) = crate::h264::make_video_encoder(
+                                                    kind, frame.width, frame.height, tw, th, preset.fps,
+                                                    preset.bitrate_kbps,
+                                                    false, // deferred probe: pipeline must not stall on (re)creation
+                                                );
+                                                if let Some(n) = note {
+                                                    tracing::warn!("{n}");
+                                                    if matches!(
+                                                        enc.as_ref().map(|e| e.backend_label()),
+                                                        Some("libx264")
+                                                    ) && kind != EncoderKind::Software
+                                                    {
+                                                        hw_unavailable = true;
+                                                    }
+                                                }
+                                                if let Some(e) = &enc {
+                                                    stats.set_encoder_label(e.backend_label());
+                                                    tracing::info!(
+                                                        "h264 encoder ready: {} {}x{} @{}kbps",
+                                                        e.backend_label(), tw, th,
+                                                        preset.bitrate_kbps
+                                                    );
+                                                }
+                                                h264_enc = enc;
+                                                // Creation stalls (spawn/probe
+                                                // leftovers) must not count
+                                                // toward adaptive step-down.
+                                                since_step = 0;
                                             }
                                             if let Some(enc) = h264_enc.as_mut() {
-                                                match enc.encode_frame(&resized.rgba, force) {
-                                                    Ok(au) if !au.is_empty() => {
-                                                        hub.publish_access_unit(
-                                                            &au,
-                                                            frame.captured_at,
-                                                            interval,
-                                                        );
+                                                // VAAPI: full frame, GPU-scaled
+                                                // in ffmpeg. Software: CPU-resized.
+                                                let src_rgba: &[u8] = if enc.is_vaapi() {
+                                                    &frame.rgba
+                                                } else {
+                                                    if resized.is_none() {
+                                                        resized = Some(Arc::new(resize_to_fit(
+                                                            &frame, box_w, box_h,
+                                                        )));
                                                     }
-                                                    Ok(_) => {}
+                                                    &resized.as_ref().unwrap().rgba
+                                                };
+                                                match enc.encode(
+                                                    src_rgba,
+                                                    force,
+                                                    frame.captured_at,
+                                                ) {
+                                                    Ok(aus) => {
+                                                        if !need_jpeg {
+                                                            let total: usize =
+                                                                aus.iter().map(|(_, a)| a.len()).sum();
+                                                            if total > 0 {
+                                                                stats.record_encoded(total);
+                                                            }
+                                                        }
+                                                        for (ts, au) in aus {
+                                                            let au_dur = match prev_au_ts {
+                                                                Some(p) => ts
+                                                                    .duration_since(p)
+                                                                    .clamp(
+                                                                        Duration::from_millis(1),
+                                                                        Duration::from_millis(250),
+                                                                    ),
+                                                                None => rtp_dur,
+                                                            };
+                                                            prev_au_ts = Some(ts);
+                                                            hub.publish_access_unit(&au, ts, au_dur);
+                                                        }
+                                                    }
                                                     Err(e) => {
-                                                        tracing::debug!("h264 encode failed: {e}")
+                                                        tracing::debug!("h264 encode failed: {e}");
+                                                        h264_enc = None; // recreate (w/ fallback) next frame
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // Low tier, encoded only while a
+                                        // viewer actually requested it.
+                                        if hub.low_viewer_count() > 0 {
+                                            let (lw, lh) = scaled_dims(
+                                                frame.width, frame.height,
+                                                PipelineOpts::low_box(box_w, box_h).0,
+                                                PipelineOpts::low_box(box_w, box_h).1,
+                                            );
+                                            let force = hub.take_low_keyframe_request();
+                                            if h264_low_enc.as_ref().map_or(true, |e| {
+                                                e.width() != lw
+                                                    || e.height() != lh
+                                                    || e.in_width() != frame.width
+                                                    || e.in_height() != frame.height
+                                            }) {
+                                                let kind = if hw_unavailable {
+                                                    EncoderKind::Software
+                                                } else {
+                                                    opts.encoder
+                                                };
+                                                let (enc, note) = crate::h264::make_video_encoder(
+                                                    kind, frame.width, frame.height, lw, lh, preset.fps,
+                                                    PipelineOpts::low_bitrate_kbps(
+                                                        preset.bitrate_kbps,
+                                                    ),
+                                                    false,
+                                                );
+                                                if let Some(n) = note {
+                                                    tracing::warn!("low tier: {n}");
+                                                    hw_unavailable = true;
+                                                }
+                                                h264_low_enc = enc;
+                                            }
+                                            if let Some(enc) = h264_low_enc.as_mut() {
+                                                let low_resized: Option<Frame> = if enc.is_vaapi() {
+                                                    None // GPU scales from full frame
+                                                } else {
+                                                    Some(resize_to_fit(
+                                                        &frame,
+                                                        PipelineOpts::low_box(box_w, box_h).0,
+                                                        PipelineOpts::low_box(box_w, box_h).1,
+                                                    ))
+                                                };
+                                                let src_rgba: &[u8] = match &low_resized {
+                                                    Some(f) => &f.rgba,
+                                                    None => &frame.rgba,
+                                                };
+                                                match enc.encode(
+                                                    src_rgba,
+                                                    force,
+                                                    frame.captured_at,
+                                                ) {
+                                                    Ok(aus) => {
+                                                        for (ts, au) in aus {
+                                                            let au_dur = match prev_low_au_ts {
+                                                                Some(p) => ts
+                                                                    .duration_since(p)
+                                                                    .clamp(
+                                                                        Duration::from_millis(1),
+                                                                        Duration::from_millis(250),
+                                                                    ),
+                                                                None => rtp_dur,
+                                                            };
+                                                            prev_low_au_ts = Some(ts);
+                                                            hub.publish_low_access_unit(
+                                                                &au, ts, au_dur,
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        tracing::debug!("low h264 encode failed: {e}");
+                                                        h264_low_enc = None;
                                                     }
                                                 }
                                             }
@@ -139,11 +482,6 @@ pub fn spawn_pipeline(
                                         box_h = nh;
                                         since_step = 0;
                                     }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("encode failed: {e}");
-                                    stats.inc_dropped(1);
-                                }
                             }
                         }
                     }
@@ -191,6 +529,7 @@ pub async fn run_headless(
     preset: Preset,
     source_kind: SourceKind,
     pin: Option<String>,
+    opts: PipelineOpts,
 ) -> anyhow::Result<()> {
     let stats = Arc::new(Stats::default());
     let ip = crate::net::detect_lan_ip();
@@ -201,11 +540,15 @@ pub async fn run_headless(
     let state = AppState::new(Arc::clone(&stats), preset, pin, url.clone());
     #[cfg(feature = "webrtc")]
     let state = state.with_webrtc(
-        crate::webrtc_hub::WebrtcHub::new(tokio::runtime::Handle::current(), Arc::clone(&stats))
-            .map_err(|e| tracing::warn!("webrtc disabled: {e}"))
-            .ok(),
+        crate::webrtc_hub::WebrtcHub::new(
+            tokio::runtime::Handle::current(),
+            Arc::clone(&stats),
+            opts.audio.enabled(),
+        )
+        .map_err(|e| tracing::warn!("webrtc disabled: {e}"))
+        .ok(),
     );
-    let _pipeline = spawn_pipeline(state.clone(), preset, source_kind);
+    let _pipeline = spawn_pipeline(state.clone(), preset, source_kind, opts);
 
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     let local = listener.local_addr()?;
@@ -236,7 +579,10 @@ mod tests {
             "http://127.0.0.1:0".into(),
         );
         let mut rx = state.tx.subscribe();
-        let handle = spawn_pipeline(state, PRESETS[3], SourceKind::Synthetic);
+        // JPEG encoding is skipped unless an MJPEG viewer is counted
+        // (the server does this per socket; the test subscribes raw).
+        state.inc_mjpeg_viewers();
+        let handle = spawn_pipeline(state, PRESETS[3], SourceKind::Synthetic, PipelineOpts::default());
         assert!(handle.fallback_note.is_none());
 
         // 720p30 synthetic: a frame should arrive well within 2 s.

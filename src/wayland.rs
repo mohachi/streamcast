@@ -17,7 +17,7 @@ use crate::source::FrameSource;
 use ashpd::desktop::Session;
 use ashpd::desktop::screencast::Screencast;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,20 +63,46 @@ pub fn swizzle_to_rgba(
     if raw.len() < stride * h.saturating_sub(1) + row_bytes {
         return None;
     }
-    let mut out = Vec::with_capacity(row_bytes * h);
-    for y in 0..h {
-        let row = &raw[y * stride..y * stride + row_bytes];
-        if map.swap_rb {
-            for px in row.chunks_exact(4) {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-        } else {
-            out.extend_from_slice(row);
+    // Fast paths (the previous version pushed per-pixel with
+    // `extend_from_slice` plus a second pass for opaque alpha):
+    // passthrough is a memcpy, everything else is a u32 SWAR
+    // transform (byte masks built with `from_ne_bytes`, so the
+    // shifts are correct on any endianness).
+    if !map.swap_rb {
+        // No byte swap: memcpy rows (fastest measured for opaque
+        // too) plus an alpha pass when needed.
+        if !map.force_opaque && stride == row_bytes {
+            return Some(raw[..row_bytes * h].to_vec());
         }
-        if map.force_opaque {
-            for px in out[y * row_bytes..].chunks_exact_mut(4) {
-                px[3] = 255;
+        let mut out = Vec::with_capacity(row_bytes * h);
+        for y in 0..h {
+            out.extend_from_slice(&raw[y * stride..y * stride + row_bytes]);
+            if map.force_opaque {
+                let row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                for px in row.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
             }
+        }
+        return Some(out);
+    }
+    let m0 = u32::from_ne_bytes([0xFF, 0, 0, 0]);
+    let m1 = u32::from_ne_bytes([0, 0xFF, 0, 0]);
+    let m2 = u32::from_ne_bytes([0, 0, 0xFF, 0]);
+    let m3 = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+    let mut out = vec![0u8; row_bytes * h];
+    for y in 0..h {
+        let src = &raw[y * stride..y * stride + row_bytes];
+        let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+            let mut v = if map.swap_rb {
+                ((px & m0) << 16) | (px & m1) | ((px & m2) >> 16)
+            } else {
+                px & (m0 | m1 | m2)
+            };
+            v |= if map.force_opaque { m3 } else { px & m3 };
+            d.copy_from_slice(&v.to_ne_bytes());
         }
     }
     Some(out)
@@ -136,7 +162,7 @@ impl WaylandSource {
     /// while the portal picker dialog is still open, we bail out
     /// instead of blocking the pipeline thread in `block_on` forever
     /// (which froze the app when closing it during/after a stop).
-    pub fn new(cancel: Arc<AtomicBool>) -> Result<Self, String> {
+    pub fn new(cancel: Arc<AtomicBool>, show_cursor: bool) -> Result<Self, String> {
         // 1) Portal setup on its own thread (it blocks on the dialog).
         //    We poll the cancel flag instead of blocking with it.
         type SetupResult = Result<(OwnedFd, u32, Session<Screencast>), String>;
@@ -145,7 +171,7 @@ impl WaylandSource {
         std::thread::Builder::new()
             .name("portal-setup".into())
             .spawn(move || {
-                let _ = tx.send(portal_runtime().block_on(setup_portal(cancel_setup)));
+                let _ = tx.send(portal_runtime().block_on(setup_portal(cancel_setup, show_cursor)));
             })
             .map_err(|e| format!("spawn portal setup thread: {e}"))?;
         let (fd, node_id, session) = loop {
@@ -252,13 +278,16 @@ impl Drop for WaylandSource {
 /// source in the portal dialog. On any failure (including cancel) the
 /// session is explicitly closed before returning, so no zombie
 /// sessions accumulate across restarts.
-async fn setup_portal(cancel: Arc<AtomicBool>) -> Result<(OwnedFd, u32, Session<Screencast>), String> {
+async fn setup_portal(
+    cancel: Arc<AtomicBool>,
+    show_cursor: bool,
+) -> Result<(OwnedFd, u32, Session<Screencast>), String> {
     let proxy = Screencast::new().await.map_err(|e| format!("no ScreenCast portal: {e}"))?;
     let session = proxy
         .create_session(Default::default())
         .await
         .map_err(|e| format!("create_session: {e}"))?;
-    match setup_rest(&proxy, &session, &cancel).await {
+    match setup_rest(&proxy, &session, &cancel, show_cursor).await {
         Ok((fd, node_id)) => Ok((fd, node_id, session)),
         Err(e) => {
             let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
@@ -271,15 +300,24 @@ async fn setup_rest(
     proxy: &Screencast,
     session: &Session<Screencast>,
     cancel: &AtomicBool,
+    show_cursor: bool,
 ) -> Result<(OwnedFd, u32), String> {
     use ashpd::desktop::PersistMode;
     use ashpd::desktop::screencast::{CursorMode, SelectSourcesOptions, SourceType};
 
+    // Phase 2 cursor toggle: EMBEDDED draws the cursor into frames,
+    // HIDDEN excludes it entirely. (METADATA would ship cursor
+    // position separately for the viewer to render — not needed here.)
+    let cursor_mode = if show_cursor {
+        CursorMode::EMBEDDED
+    } else {
+        CursorMode::HIDDEN
+    };
     proxy
         .select_sources(
             session,
             SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_cursor_mode(cursor_mode)
                 .set_sources(SourceType::MONITOR)
                 .set_multiple(false)
                 .set_persist_mode(PersistMode::DoNot),
@@ -374,6 +412,19 @@ fn pw_run(
     let neg: Arc<Mutex<Option<Negotiated>>> = Arc::new(Mutex::new(None));
     let neg_process = Arc::clone(&neg);
     let slot_process = Arc::clone(&slot);
+    // Production instrumentation: frames the compositor/PipeWire
+    // actually delivers vs frames the pipeline consumes. If
+    // production is ~26/s the cap is upstream (portal/compositor);
+    // if production is 60/s with many overwrites, the cap is
+    // consumption-side. Logged at debug every few seconds.
+    let prod_count = Arc::new(AtomicU64::new(0));
+    let prod_overwritten = Arc::new(AtomicU64::new(0));
+    let prod_swizzle_us = Arc::new(AtomicU64::new(0));
+    let prod_last_log = Arc::new(Mutex::new(Instant::now()));
+    let prod_count_cb = Arc::clone(&prod_count);
+    let prod_overwritten_cb = Arc::clone(&prod_overwritten);
+    let prod_swizzle_us_cb = Arc::clone(&prod_swizzle_us);
+    let prod_last_log_cb = Arc::clone(&prod_last_log);
 
     let _listener = stream
         .add_local_listener_with_user_data(UserData { neg: Arc::clone(&neg) })
@@ -416,6 +467,10 @@ fn pw_run(
         .process(move |stream, _user_data| {
             let Some(neg) = *neg_process.lock().unwrap() else { return };
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            // Stamp capture time at dequeue, BEFORE the swizzle copy:
+            // the copy happens in this callback, so stamping after it
+            // shifted/blurred every RTP delta by the copy duration.
+            let captured_at = Instant::now();
             // Dropping `buffer` at end of scope queues it back to the stream.
             let datas = buffer.datas_mut();
             if datas.is_empty() {
@@ -438,20 +493,41 @@ fn pw_run(
             if end > raw.len() {
                 return;
             }
+            let swizzle_t0 = Instant::now();
             let Some(rgba) = swizzle_to_rgba(&raw[offset..end], neg.width, neg.height, stride, neg.map) else {
                 return;
             };
+            prod_swizzle_us_cb.fetch_add(swizzle_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             let frame = Frame {
                 width: neg.width,
                 height: neg.height,
                 rgba,
-                captured_at: Instant::now(),
+                captured_at,
             };
             let (lock, cvar) = &*slot_process;
             let mut guard = lock.lock().unwrap();
+            if guard.frame.is_some() {
+                prod_overwritten_cb.fetch_add(1, Ordering::Relaxed);
+            }
             guard.frame = Some(frame); // latest wins; stale overwritten
             drop(guard);
             cvar.notify_all();
+            let produced = prod_count_cb.fetch_add(1, Ordering::Relaxed) + 1;
+            if produced % 120 == 0 {
+                let mut last = prod_last_log_cb.lock().unwrap();
+                let elapsed = last.elapsed();
+                if elapsed >= Duration::from_secs(5) {
+                    let n = prod_count_cb.swap(0, Ordering::Relaxed);
+                    let overwritten = prod_overwritten_cb.swap(0, Ordering::Relaxed);
+                    let swizzle_us = prod_swizzle_us_cb.swap(0, Ordering::Relaxed);
+                    tracing::debug!(
+                        "pipewire production: {n} frames in {elapsed:.1?} ({:.1} fps), {overwritten} overwritten unconsumed, avg swizzle {:.2}ms/frame",
+                        n as f64 / elapsed.as_secs_f64(),
+                        swizzle_us as f64 / n.max(1) as f64 / 1000.0
+                    );
+                    *last = Instant::now();
+                }
+            }
         })
         .register()
         .map_err(|e| format!("listener register: {e}"))?;
@@ -568,6 +644,21 @@ mod tests {
         let out = swizzle_to_rgba(&raw, 2, 2, 12, map(true, false)).unwrap();
         assert_eq!(out.len(), 16);
         assert_eq!(&out[8..16], &[3, 2, 1, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn swizzle_bgrx_swaps_and_forces_opaque() {
+        // (B,G,R,x-garbage) -> (R,G,B,255)
+        let raw = [10, 20, 30, 0, 40, 50, 60, 99];
+        let out = swizzle_to_rgba(&raw, 2, 1, 8, map(true, true)).unwrap();
+        assert_eq!(out, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn swizzle_rgba_passthrough_tight() {
+        let raw = [1, 2, 3, 4, 5, 6, 7, 8];
+        let out = swizzle_to_rgba(&raw, 2, 1, 8, map(false, false)).unwrap();
+        assert_eq!(out, raw.to_vec());
     }
 
     #[test]

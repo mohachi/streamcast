@@ -21,14 +21,26 @@ use tokio::sync::broadcast;
 /// Frame fan-out hub. Capacity is deliberately tiny: a viewer that
 /// cannot keep up skips frames rather than buffering seconds of video.
 pub const HUB_CAPACITY: usize = 4;
+/// Raw resized-frame hub for per-viewer MJPEG re-encodes at custom
+/// quality (Phase 2). Even smaller: frames are big, only the newest
+/// matters.
+pub const RAW_HUB_CAPACITY: usize = 2;
 
 #[derive(Clone)]
 pub struct AppState {
+    /// Default-quality JPEG bytes (encode-once for the common case).
     pub tx: broadcast::Sender<Arc<Vec<u8>>>,
+    /// Resized RGBA frames, for viewers who asked for a custom
+    /// JPEG quality via `set_quality`.
+    pub raw_tx: broadcast::Sender<Arc<crate::pipeline::Frame>>,
     pub stats: Arc<Stats>,
     pub preset: Preset,
     pub pin: Option<String>,
     pub join_url: String,
+    /// Viewers currently consuming the MJPEG path (pipeline skips
+    /// JPEG encoding entirely when this is 0 — e.g. all viewers are
+    /// on WebRTC, which was wasting ~half the encode budget).
+    pub mjpeg_viewers: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(feature = "webrtc")]
     pub webrtc: Option<Arc<crate::webrtc_hub::WebrtcHub>>,
 }
@@ -36,15 +48,41 @@ pub struct AppState {
 impl AppState {
     pub fn new(stats: Arc<Stats>, preset: Preset, pin: Option<String>, join_url: String) -> Self {
         let (tx, _) = broadcast::channel(HUB_CAPACITY);
+        let (raw_tx, _) = broadcast::channel(RAW_HUB_CAPACITY);
         Self {
             tx,
+            raw_tx,
             stats,
             preset,
             pin,
             join_url,
+            mjpeg_viewers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(feature = "webrtc")]
             webrtc: None,
         }
+    }
+
+    pub fn inc_mjpeg_viewers(&self) {
+        self.mjpeg_viewers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn dec_mjpeg_viewers(&self) {
+        // Saturating: a missed pairing must not wrap to a huge count
+        // (that would just re-enable JPEG encoding, the safe side).
+        let mut cur = self.mjpeg_viewers.load(std::sync::atomic::Ordering::Relaxed);
+        while cur > 0 {
+            match self.mjpeg_viewers.compare_exchange_weak(
+                cur,
+                cur - 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    pub fn mjpeg_viewer_count(&self) -> usize {
+        self.mjpeg_viewers.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(feature = "webrtc")]
@@ -63,9 +101,24 @@ impl AppState {
             false
         }
     }
+    /// Phase 2: will WebRTC negotiation here include an audio track?
+    pub fn audio_ready(&self) -> bool {
+        #[cfg(feature = "webrtc")]
+        {
+            self.webrtc.as_ref().map(|h| h.is_audio_enabled()).unwrap_or(false)
+        }
+        #[cfg(not(feature = "webrtc"))]
+        {
+            false
+        }
+    }
     /// Publish one encoded frame to all viewers. Returns listener count.
     pub fn publish(&self, frame: Vec<u8>) -> usize {
         self.tx.send(Arc::new(frame)).unwrap_or(0)
+    }
+    /// Publish one resized raw frame (per-viewer JPEG path).
+    pub fn publish_frame(&self, frame: Arc<crate::pipeline::Frame>) -> usize {
+        self.raw_tx.send(frame).unwrap_or(0)
     }
     pub fn viewer_count(&self) -> usize {
         self.tx.receiver_count()
@@ -104,6 +157,10 @@ async fn health(State(s): State<AppState>) -> Json<Value> {
         "transport": "mjpeg-ws",
         "webrtc_ready": s.webrtc_ready(),
         "webrtc_viewers": snap.webrtc_viewers,
+        "audio_ready": s.audio_ready(),
+        "audio_enabled": snap.audio_enabled,
+        "audio_packets": snap.audio_packets,
+        "encoder": snap.encoder_label,
     }))
 }
 
@@ -123,6 +180,11 @@ async fn stats_json(State(s): State<AppState>) -> Json<Value> {
         "frame_age_ms": snap.frame_age_ms,
         "webrtc_ready": s.webrtc_ready(),
         "webrtc_viewers": snap.webrtc_viewers,
+        "audio_ready": s.audio_ready(),
+        "audio_enabled": snap.audio_enabled,
+        "audio_packets": snap.audio_packets,
+        "audio_bytes": snap.audio_bytes,
+        "encoder": snap.encoder_label,
     }))
 }
 
@@ -154,12 +216,18 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     use futures_util::{SinkExt, StreamExt};
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.tx.subscribe();
+    let mut raw_rx = state.raw_tx.subscribe();
     state.stats.viewer_connected();
     let viewer_id = NEXT_VIEWER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // MJPEG binary frames flow until this viewer negotiates WebRTC;
     // then we stop wasting bandwidth on JPEGs it no longer displays.
     let mut mjpeg_on = true;
     let mut webrtc_active = false;
+    state.inc_mjpeg_viewers();
+    let mut mjpeg_counted = true;
+    // Phase 2 per-viewer MJPEG quality: None = shared default-quality
+    // JPEG hub; Some(q) = re-encode raw frames at q for this viewer.
+    let mut mjpeg_quality: Option<u8> = None;
 
     let hello = ServerMsg::Hello {
         viewers: state.stats.snapshot().viewers,
@@ -172,6 +240,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             "mjpeg-ws".to_string()
         },
         webrtc_ready: state.webrtc_ready(),
+        audio_ready: state.audio_ready(),
     };
     let _ = sender
         .send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
@@ -197,6 +266,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     uptime_secs: snap.uptime_secs,
                                     encode_ms: snap.encode_ms,
                                     frame_age_ms: snap.frame_age_ms,
+                                    audio_packets: snap.audio_packets,
                                 };
                                 let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
                             }
@@ -209,6 +279,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                 Ok(answer_sdp) => {
                                                     mjpeg_on = false;
                                                     webrtc_active = true;
+                                                    if mjpeg_counted {
+                                                        state.dec_mjpeg_viewers();
+                                                        mjpeg_counted = false;
+                                                    }
                                                     let msg = ServerMsg::WebrtcAnswer { sdp: answer_sdp };
                                                     let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
                                                 }
@@ -231,18 +305,27 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     let _ = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await;
                                 }
                             }
-                            Ok(ClientMsg::IceCandidate { candidate }) => {
+                            Ok(ClientMsg::IceCandidate { candidate, sdp_mid, sdp_mline_index }) => {
                                 #[cfg(feature = "webrtc")]
                                 if let Some(hub) = &state.webrtc {
-                                    if let Err(e) = hub.add_ice_candidate(viewer_id, candidate).await {
+                                    if let Err(e) = hub
+                                        .add_ice_candidate(viewer_id, candidate, sdp_mid, sdp_mline_index)
+                                        .await
+                                    {
                                         tracing::debug!("add_ice_candidate viewer {viewer_id}: {e}");
                                     }
                                 }
                                 #[cfg(not(feature = "webrtc"))]
-                                let _ = candidate;
+                                {
+                                    let _ = (candidate, sdp_mid, sdp_mline_index);
+                                }
                             }
                             Ok(ClientMsg::FallbackMjpeg) => {
                                 mjpeg_on = true;
+                                if !mjpeg_counted {
+                                    state.inc_mjpeg_viewers();
+                                    mjpeg_counted = true;
+                                }
                                 if webrtc_active {
                                     webrtc_active = false;
                                     #[cfg(feature = "webrtc")]
@@ -254,9 +337,16 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             Ok(ClientMsg::WebrtcAnswer { .. }) => {
                                 // We are the answerer; clients never send answers.
                             }
-                            Ok(ClientMsg::SetQuality { .. }) => {
-                                // Per-viewer quality lands with WebRTC; today the
-                                // shared encode serves everyone identically.
+                            Ok(ClientMsg::SetQuality { quality }) => {
+                                // Phase 2 per-viewer quality: MJPEG viewers
+                                // get a private re-encode at this quality;
+                                // WebRTC viewers switch encode tier (<60 =
+                                // half-res low tier, encoded on demand).
+                                mjpeg_quality = Some(quality.clamp(1, 100));
+                                #[cfg(feature = "webrtc")]
+                                if let Some(hub) = &state.webrtc {
+                                    hub.set_viewer_quality(viewer_id, quality);
+                                }
                             }
                             Err(_) => {
                                 let msg = ServerMsg::Error { message: "unparsable message (expected JSON with \"type\")".into() };
@@ -269,7 +359,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     Some(Err(_)) => break,
                 }
             }
-            frame = rx.recv() => {
+            // Default-quality viewers: shared encode-once JPEG hub.
+            frame = rx.recv(), if mjpeg_quality.is_none() => {
                 match frame {
                     Ok(bytes) => {
                         if mjpeg_on
@@ -286,7 +377,35 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+            // Custom-quality viewers (Phase 2): private JPEG re-encode
+            // of the newest raw frame at the requested quality. This
+            // blocks a tokio worker for ~encode time; acceptable on
+            // the MJPEG fallback path (viewers who opt into custom
+            // quality are few, and the runtime is multi-threaded).
+            raw = raw_rx.recv(), if mjpeg_quality.is_some() => {
+                match raw {
+                    Ok(frame) => {
+                        if mjpeg_on {
+                            if let Ok(bytes) =
+                                crate::encode::jpeg_encode(&frame, mjpeg_quality.unwrap_or(75))
+                            {
+                                if sender.send(Message::Binary(bytes.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        state.stats.inc_dropped(n);
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
+    }
+    if mjpeg_counted {
+        state.dec_mjpeg_viewers();
     }
     #[cfg(feature = "webrtc")]
     if let Some(hub) = &state.webrtc {
@@ -318,6 +437,16 @@ mod tests {
         let got = rx.try_recv().expect("frame");
         assert_eq!(*got, vec![1, 2, 3]);
         assert_eq!(state.viewer_count(), 1);
+    }
+
+    #[test]
+    fn raw_hub_publish_reaches_subscriber() {
+        let state = AppState::new(Arc::new(Stats::new()), crate::config::PRESETS[3], None, "http://127.0.0.1:8080".into());
+        let mut rx = state.raw_tx.subscribe();
+        let frame = Arc::new(crate::pipeline::Frame::solid(64, 48, [1, 2, 3, 255]));
+        assert_eq!(state.publish_frame(Arc::clone(&frame)), 1);
+        let got = rx.try_recv().expect("raw frame");
+        assert_eq!((got.width, got.height), (64, 48));
     }
 
     #[test]

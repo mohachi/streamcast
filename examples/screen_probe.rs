@@ -28,7 +28,7 @@ fn main() {
     for cycle in 1..=2 {
         println!("=== cycle {cycle}: creating source (pick a monitor in the dialog) ===");
         let t0 = Instant::now();
-        let (mut src, note) = make_source(SourceKind::Screen, 1280, 720, std::sync::Arc::new(AtomicBool::new(false)));
+        let (mut src, note) = make_source(SourceKind::Screen, 1280, 720, std::sync::Arc::new(AtomicBool::new(false)), true);
         println!(
             "cycle {cycle}: source={} created in {:?}{}",
             src.label(),

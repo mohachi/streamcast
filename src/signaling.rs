@@ -21,7 +21,15 @@ pub enum ClientMsg {
     // --- Phase 1 (WebRTC via str0m): reserved, parsed today. ---
     WebrtcOffer { sdp: String },
     WebrtcAnswer { sdp: String },
-    IceCandidate { candidate: String },
+    IceCandidate {
+        candidate: String,
+        /// SDP mid of the m-line this candidate belongs to ("0" video,
+        /// "1" audio with Phase-2 audio). Older viewers omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdp_mline_index: Option<u16>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +43,11 @@ pub enum ServerMsg {
         /// Transport in use right now: "mjpeg-ws" | "webrtc".
         transport: String,
         webrtc_ready: bool,
+        /// Phase 2: host will negotiate an Opus audio track in the
+        /// WebRTC offer/answer (viewers should add an audio
+        /// transceiver and unmute on user gesture).
+        #[serde(default)]
+        audio_ready: bool,
     },
     Stats {
         viewers: usize,
@@ -46,6 +59,8 @@ pub enum ServerMsg {
         uptime_secs: u64,
         encode_ms: f64,
         frame_age_ms: f64,
+        #[serde(default)]
+        audio_packets: u64,
     },
     Pong,
     Error { message: String },
@@ -67,7 +82,7 @@ mod tests {
             ClientMsg::FallbackMjpeg,
             ClientMsg::WebrtcOffer { sdp: "v=0\r\n...".into() },
             ClientMsg::WebrtcAnswer { sdp: "v=0\r\n...".into() },
-            ClientMsg::IceCandidate { candidate: "candidate:1 1 udp".into() },
+            ClientMsg::IceCandidate { candidate: "candidate:1 1 udp".into(), sdp_mid: Some("1".into()), sdp_mline_index: Some(1) },
         ];
         for c in cases {
             let j = serde_json::to_string(&c).unwrap();
@@ -80,7 +95,7 @@ mod tests {
     fn server_msgs_roundtrip_with_tags() {
         let m = ServerMsg::Hello {
             viewers: 2, width: 1280, height: 720, fps: 30,
-            transport: "mjpeg-ws".into(), webrtc_ready: false,
+            transport: "mjpeg-ws".into(), webrtc_ready: false, audio_ready: true,
         };
         let j = serde_json::to_string(&m).unwrap();
         assert!(j.contains("\"type\":\"hello\""), "{j}");
@@ -89,7 +104,7 @@ mod tests {
         let s = ServerMsg::Stats {
             viewers: 1, fps: 29.7, width: 1280, height: 720,
             bitrate_kbps: 2500, frames_dropped: 3, uptime_secs: 42,
-            encode_ms: 12.5, frame_age_ms: 40.0,
+            encode_ms: 12.5, frame_age_ms: 40.0, audio_packets: 1234,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<ServerMsg>(&j).unwrap(), s);
@@ -100,6 +115,18 @@ mod tests {
         let bad = r#"{"type":"explode"}"#;
         assert!(serde_json::from_str::<ClientMsg>(bad).is_err());
         assert!(serde_json::from_str::<ClientMsg>("not json").is_err());
+    }
+
+    #[test]
+    fn ice_candidate_without_mid_omits_optional_fields() {
+        let m = ClientMsg::IceCandidate {
+            candidate: "candidate:1".into(), sdp_mid: None, sdp_mline_index: None,
+        };
+        let j = serde_json::to_string(&m).unwrap();
+        assert_eq!(j, r#"{"type":"ice_candidate","candidate":"candidate:1"}"#);
+        // And the legacy wire form (no mid fields) still parses.
+        let back: ClientMsg = serde_json::from_str(r#"{"type":"ice_candidate","candidate":"candidate:1"}"#).unwrap();
+        assert_eq!(back, m);
     }
 
     #[test]
