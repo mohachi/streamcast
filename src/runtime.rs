@@ -91,6 +91,39 @@ pub fn spawn_pipeline(
             );
             tracing::info!("pipeline started: source={} preset={}", source.label(), preset.name);
 
+            // --- Phase 3A: LAN multicast publish + mDNS advertisement ---
+            // Starts the hub's multicast tap (same paced RTP bus as
+            // WebRTC) and advertises group:port + browser URL so
+            // native instances can discover and join. Failures are
+            // non-fatal: WebRTC/browser viewing keeps working.
+            #[cfg(all(feature = "webrtc", feature = "multicast"))]
+            let mut advertiser: Option<crate::discovery::Advertiser> = None;
+            #[cfg(all(feature = "webrtc", feature = "multicast"))]
+            if let Some(hub) = &state.webrtc {
+                let cfg = crate::multicast::MulticastConfig::alloc_random();
+                let iface: std::net::Ipv4Addr = match crate::net::detect_lan_ip() {
+                    std::net::IpAddr::V4(v4) => v4,
+                    std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+                };
+                match hub.start_multicast(cfg, iface) {
+                    Ok(()) => match crate::discovery::Advertiser::advertise(
+                        &crate::discovery::advertised_name(),
+                        cfg.group,
+                        cfg.port,
+                        Some(state.join_url.as_str()),
+                        iface,
+                    ) {
+                        Ok(adv) => advertiser = Some(adv),
+                        Err(e) => tracing::warn!(
+                            "mDNS advertisement failed (multicast still publishing): {e}"
+                        ),
+                    },
+                    Err(e) => {
+                        tracing::warn!("multicast start failed (WebRTC unaffected): {e}")
+                    }
+                }
+            }
+
             // --- Phase 2 audio thread (system/mic -> Opus -> hub) ---
             // Created here so its fallback note can join the GUI note.
             let mut audio_note: Option<String> = None;
@@ -127,10 +160,16 @@ pub fn spawn_pipeline(
                                 while !stop_audio.load(Ordering::Relaxed) {
                                     match audio_src.next_block() {
                                         Some(pcm) => {
-                                            // No viewers: skip the encode
+                                            // No viewers (and no multicast
+                                            // listeners): skip the encode
                                             // (packets would have nowhere
                                             // to go), keep the pacing.
-                                            if hub.viewer_count() == 0 {
+                                            #[cfg(feature = "multicast")]
+                                            let no_viewers = hub.viewer_count() == 0
+                                                && !hub.multicast_active();
+                                            #[cfg(not(feature = "multicast"))]
+                                            let no_viewers = hub.viewer_count() == 0;
+                                            if no_viewers {
                                                 next += frame_dur;
                                                 let now = Instant::now();
                                                 if next > now {
@@ -301,7 +340,12 @@ pub fn spawn_pipeline(
                                     // viewer is connected (zero cost idle).
                                     #[cfg(feature = "webrtc")]
                                     if let Some(hub) = &state.webrtc {
-                                        if hub.viewer_count() > 0 {
+                                        #[cfg(feature = "multicast")]
+                                        let want_encode = hub.viewer_count() > 0
+                                            || hub.multicast_active();
+                                        #[cfg(not(feature = "multicast"))]
+                                        let want_encode = hub.viewer_count() > 0;
+                                        if want_encode {
                                             let force = hub.take_keyframe_request();
                                             if h264_enc.as_ref().map_or(true, |e| {
                                                 e.width() != tw
@@ -503,6 +547,10 @@ pub fn spawn_pipeline(
                 if elapsed < interval {
                     std::thread::sleep(interval - elapsed);
                 }
+            }
+            #[cfg(all(feature = "webrtc", feature = "multicast"))]
+            if let Some(adv) = advertiser {
+                adv.unregister();
             }
             stats.mark_stopped();
             tracing::info!("pipeline thread stopped (source={})", source.label());
