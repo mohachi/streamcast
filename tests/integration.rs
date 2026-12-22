@@ -572,3 +572,100 @@ async fn webrtc_viewer_receives_audio_and_video() {
     drop(_pipeline);
     server_task.abort();
 }
+
+/// Phase 3A: hub multicast tap → same-host multicast receiver →
+/// reassembled access units. Exercises the full native-transport
+/// path (packetize once → pacer → UDP multicast → depacketize)
+/// without any WebRTC viewer. Same-host loopback delivery; the
+/// test skips gracefully when multicast sockets are unavailable.
+#[cfg(all(feature = "webrtc", feature = "multicast"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hub_multicast_loopback_delivers_access_units() {
+    use std::net::Ipv4Addr;
+    use std::time::Instant;
+    use streamcast::config::EncoderKind;
+    use streamcast::h264::make_video_encoder;
+    use streamcast::receiver::{spawn_receiver, ReceivedUnit};
+
+    let stats = Arc::new(Stats::new());
+    let hub = streamcast::webrtc_hub::WebrtcHub::new(
+        tokio::runtime::Handle::current(),
+        stats,
+        false,
+    )
+    .expect("webrtc hub");
+    let group = Ipv4Addr::new(239, 192, 77, 77);
+    let port = 45_678u16;
+    if let Err(e) = hub.start_multicast(
+        streamcast::multicast::MulticastConfig { group, port },
+        Ipv4Addr::LOCALHOST,
+    ) {
+        eprintln!("multicast unavailable in this environment, skipping: {e}");
+        return;
+    }
+    assert!(hub.multicast_active());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let handle = match spawn_receiver(
+        &tokio::runtime::Handle::current(),
+        group,
+        port,
+        Ipv4Addr::LOCALHOST,
+        tx,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("multicast receiver unavailable, skipping: {e}");
+            return;
+        }
+    };
+
+    // Software-encode a few synthetic frames and publish them the
+    // same way the pipeline does (no WebRTC viewers attached).
+    let (mut enc, note) = make_video_encoder(
+        EncoderKind::Software,
+        320, 240, 320, 240, 30, 500, false,
+    );
+    let mut enc = enc.expect("software encoder");
+    let _ = note;
+    let t0 = Instant::now();
+    for i in 0..12u32 {
+        let mut rgba = vec![0u8; 320 * 240 * 4];
+        for (j, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let v = ((j as u32) * 7 + i * 131) % 251;
+            px[0] = v as u8;
+            px[1] = (255 - v) as u8;
+            px[2] = ((j / 320) % 251) as u8;
+            px[3] = 255;
+        }
+        let ts = t0 + Duration::from_millis((i * 33) as u64);
+        let aus = enc.encode(&rgba, i == 0, ts).expect("encode");
+        for (ats, au) in aus {
+            hub.publish_access_unit(&au, ats, Duration::from_millis(33));
+        }
+    }
+
+    // Reassembled AUs must arrive over multicast loopback and
+    // contain Annex-B start codes + an SPS NAL (type 7 = 0x67) —
+    // sealing the full path packetize → pacer → multicast tap →
+    // depacketize. The receiver can join mid-GOP, so accept the
+    // SPS in any of the first few AUs and dump prefixes on failure.
+    let mut saw_sps = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline && !saw_sps {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(ReceivedUnit::VideoAu { annexb, .. })) => {
+                assert!(annexb.len() > 20, "AU suspiciously small: {}B", annexb.len());
+                assert!(
+                    annexb.windows(4).any(|w| w == [0, 0, 0, 1]),
+                    "AU must contain Annex-B start codes"
+                );
+                saw_sps = annexb.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]);
+            }
+            Ok(Some(ReceivedUnit::AudioOpus { .. })) => continue,
+            Ok(None) => panic!("receiver channel closed before any AU"),
+            Err(_) => panic!("no multicast AU within timeout (saw_sps={saw_sps})"),
+        }
+    }
+    assert!(saw_sps, "no SPS NAL seen in multicast AUs");
+    handle.abort();
+}
