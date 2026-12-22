@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
 use std::time::Duration;
 use streamcast::config::{Preset, SourceKind, PRESETS};
-use streamcast::runtime::{spawn_pipeline, PipelineHandle};
+use streamcast::runtime::{spawn_pipeline, PipelineHandle, PipelineOpts};
 use streamcast::server::{build_router, AppState};
 use streamcast::stats::Stats;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -28,7 +28,7 @@ async fn start_server(pin: Option<String>, with_pipeline: bool, preset: Preset) 
     );
     let _ = &state;
     let pipeline = if with_pipeline {
-        Some(spawn_pipeline(state.clone(), preset, SourceKind::Synthetic))
+        Some(spawn_pipeline(state.clone(), preset, SourceKind::Synthetic, PipelineOpts::default()))
     } else {
         None
     };
@@ -174,6 +174,7 @@ async fn webrtc_viewer_receives_rtp_from_synthetic_source() {
     let hub = streamcast::webrtc_hub::WebrtcHub::new(
         tokio::runtime::Handle::current(),
         Arc::clone(&stats),
+        false,
     )
     .expect("webrtc hub");
     let hub_for_assert = Arc::clone(&hub);
@@ -184,7 +185,7 @@ async fn webrtc_viewer_receives_rtp_from_synthetic_source() {
         "http://127.0.0.1:0/".into(),
     )
     .with_webrtc(Some(hub));
-    let _pipeline = spawn_pipeline(state.clone(), PRESETS[3], SourceKind::Synthetic);
+    let _pipeline = spawn_pipeline(state.clone(), PRESETS[3], SourceKind::Synthetic, PipelineOpts::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
@@ -331,6 +332,241 @@ async fn webrtc_viewer_receives_rtp_from_synthetic_source() {
     let nbytes = bytes.load(Ordering::Relaxed);
     assert!(npk > 0 && nbytes > 1000, "packets={npk} bytes={nbytes}");
     assert!(stats.snapshot().webrtc_viewers >= 1, "server counted webrtc viewer");
+
+    let _ = pc.close().await;
+    drop(_pipeline);
+    server_task.abort();
+}
+
+/// Phase 2 per-viewer MJPEG quality: two viewers on the same shared
+/// pipeline request q10 and q95; their received JPEG sizes must
+/// differ substantially (private re-encode from the raw hub).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_viewer_mjpeg_quality_changes_frame_size() {
+    let h = start_server(None, true, PRESETS[3]).await;
+
+    async fn collect_sizes(url: &str, quality: u8, want: usize) -> Vec<usize> {
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.expect("ws connect");
+        // Consume hello first (it may interleave with binary frames).
+        let _ = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+        ws.send(WsMsg::Text(
+            serde_json::json!({ "type": "set_quality", "quality": quality })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send set_quality");
+        let mut sizes = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while sizes.len() < want {
+            assert!(tokio::time::Instant::now() < deadline, "only {} frames for q{}", sizes.len(), quality);
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                Ok(Some(Ok(WsMsg::Binary(b)))) => sizes.push(b.len()),
+                Ok(Some(Ok(_))) => continue,
+                other => panic!("ws ended collecting q{quality}: {other:?}"),
+            }
+        }
+        sizes
+    }
+
+    let (lo, hi) = tokio::join!(
+        collect_sizes(&h.ws_url, 10, 8),
+        collect_sizes(&h.ws_url, 95, 8),
+    );
+    let avg = |v: &[usize]| v.iter().sum::<usize>() as f64 / v.len().max(1) as f64;
+    let (lo_avg, hi_avg) = (avg(&lo), avg(&hi));
+    assert!(
+        lo_avg < hi_avg * 0.6,
+        "q10 avg {lo_avg:.0}B should be <60% of q95 avg {hi_avg:.0}B (lo={lo:?} hi={hi:?})"
+    );
+}
+
+/// Phase 2 WebRTC audio+video loopback: synthetic tone audio +
+/// synthetic video, client offers both transceivers, both RTP kinds
+/// must arrive and the answer must carry m=audio and m=video.
+#[cfg(feature = "webrtc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webrtc_viewer_receives_audio_and_video() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use webrtc::peer_connection::{
+        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+    };
+
+    let stats = Arc::new(Stats::new());
+    let hub = streamcast::webrtc_hub::WebrtcHub::new(
+        tokio::runtime::Handle::current(),
+        Arc::clone(&stats),
+        true, // audio enabled
+    )
+    .expect("webrtc hub");
+    let state = AppState::new(
+        Arc::clone(&stats),
+        PRESETS[3],
+        None,
+        "http://127.0.0.1:0/".into(),
+    )
+    .with_webrtc(Some(hub));
+    let _pipeline = spawn_pipeline(
+        state.clone(),
+        PRESETS[3],
+        SourceKind::Synthetic,
+        PipelineOpts {
+            audio: streamcast::config::AudioMode::Synthetic,
+            encoder: streamcast::config::EncoderKind::Software,
+            ..Default::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .expect("ws connect");
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("hello timeout")
+        .unwrap()
+        .unwrap();
+    assert!(hello.to_string().contains("\"audio_ready\":true"), "hello: {hello}");
+    assert!(hello.to_string().contains("\"webrtc_ready\":true"), "hello: {hello}");
+
+    #[derive(Clone)]
+    struct AVHandler {
+        gather_tx: webrtc::runtime::Sender<()>,
+        audio_bytes: Arc<AtomicU64>,
+        video_bytes: Arc<AtomicU64>,
+    }
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for AVHandler {
+        async fn on_ice_gathering_state_change(&self, s: RTCIceGatheringState) {
+            if s == RTCIceGatheringState::Complete {
+                let _ = self.gather_tx.try_send(());
+            }
+        }
+        async fn on_track(&self, track: Arc<dyn webrtc::media_stream::track_remote::TrackRemote>) {
+            let counter = match track.kind().await {
+                rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Audio => Arc::clone(&self.audio_bytes),
+                _ => Arc::clone(&self.video_bytes),
+            };
+            tokio::spawn(async move {
+                use webrtc::media_stream::track_remote::TrackRemoteEvent;
+                while let Some(evt) = track.poll().await {
+                    if let TrackRemoteEvent::OnRtpPacket(pkt) = evt {
+                        counter.fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    }
+
+    let audio_bytes = Arc::new(AtomicU64::new(0));
+    let video_bytes = Arc::new(AtomicU64::new(0));
+    let (gather_tx, mut gather_rx) = webrtc::runtime::channel::<()>(1);
+    let handler = Arc::new(AVHandler {
+        gather_tx,
+        audio_bytes: Arc::clone(&audio_bytes),
+        video_bytes: Arc::clone(&video_bytes),
+    });
+
+    let mut engine = rtc::peer_connection::configuration::media_engine::MediaEngine::default();
+    engine.register_default_codecs().expect("codecs");
+    let registry = rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors(
+        rtc::interceptor::Registry::new(),
+        &mut engine,
+    )
+    .expect("interceptors");
+    let config = rtc::peer_connection::configuration::RTCConfigurationBuilder::new().build();
+    let pc: Arc<dyn PeerConnection> = Arc::new(
+        PeerConnectionBuilder::new()
+            .with_configuration(config)
+            .with_media_engine(engine)
+            .with_interceptor_registry(registry)
+            .with_handler(handler)
+            .with_runtime(webrtc::runtime::default_runtime().expect("runtime"))
+            .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+            .build()
+            .await
+            .expect("client pc"),
+    );
+
+    for kind in [
+        rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Video,
+        rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Audio,
+    ] {
+        pc.add_transceiver_from_kind(
+            kind,
+            Some(rtc::rtp_transceiver::RTCRtpTransceiverInit {
+                direction: rtc::rtp_transceiver::RTCRtpTransceiverDirection::Recvonly,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("transceiver");
+    }
+
+    let offer = pc.create_offer(None).await.expect("create offer");
+    pc.set_local_description(offer).await.expect("set local");
+    tokio::time::timeout(Duration::from_secs(5), gather_rx.recv())
+        .await
+        .expect("gather timeout");
+    let local = pc.local_description().await.expect("local desc");
+
+    ws.send(WsMsg::Text(
+        serde_json::json!({ "type": "webrtc_offer", "sdp": local.sdp })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send offer");
+
+    let answer_sdp = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMsg::Text(t))) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+                    if v.get("type").and_then(|x| x.as_str()) == Some("webrtc_answer") {
+                        return v["sdp"].as_str().unwrap_or_default().to_string();
+                    }
+                    if v.get("type").and_then(|x| x.as_str()) == Some("error") {
+                        panic!("server error during webrtc handshake: {t}");
+                    }
+                }
+                Some(Ok(_)) => continue,
+                other => panic!("ws ended during handshake: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("answer within 15s");
+    assert!(answer_sdp.contains("m=video"), "answer video: {answer_sdp:.200}");
+    assert!(answer_sdp.contains("m=audio"), "answer must carry audio: {answer_sdp:.400}");
+    assert!(answer_sdp.to_lowercase().contains("opus"), "answer opus: {answer_sdp:.400}");
+
+    pc.set_remote_description(
+        rtc::peer_connection::sdp::RTCSessionDescription::answer(answer_sdp)
+            .expect("parse answer"),
+    )
+    .await
+    .expect("set remote answer");
+
+    // Both kinds must flow (tone audio is tiny packets: threshold low
+    // for audio, still proves a real RTP audio stream).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while audio_bytes.load(Ordering::Relaxed) <= 200 || video_bytes.load(Ordering::Relaxed) <= 1000 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "media did not flow: audio={}B video={}B stats={:?}",
+            audio_bytes.load(Ordering::Relaxed),
+            video_bytes.load(Ordering::Relaxed),
+            stats.snapshot()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(stats.snapshot().audio_packets > 0, "server counted audio packets");
+    assert!(stats.snapshot().audio_enabled, "audio marked enabled");
 
     let _ = pc.close().await;
     drop(_pipeline);
