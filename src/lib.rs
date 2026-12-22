@@ -18,6 +18,8 @@ pub mod viewer;
 #[cfg(feature = "capture-wayland")]
 pub mod wayland;
 #[cfg(feature = "webrtc")]
+pub mod audio;
+#[cfg(feature = "webrtc")]
 pub mod h264;
 #[cfg(feature = "webrtc")]
 pub mod webrtc_hub;

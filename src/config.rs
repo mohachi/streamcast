@@ -27,6 +27,98 @@ impl SourceKind {
     }
 }
 
+/// What audio (if any) rides along on the WebRTC stream. MJPEG
+/// viewers never get audio (no <video> element to play it on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AudioMode {
+    /// No audio track at all (video-only negotiation, zero overhead).
+    Off,
+    /// System/desktop output only (PulseAudio/PipeWire monitor source).
+    System,
+    /// Microphone only (default PulseAudio/PipeWire source).
+    Mic,
+    /// System output mixed with the microphone (Discord Go Live style).
+    #[default]
+    SystemMic,
+    /// Synthetic sine tone — headless/CI/test patterns, like the
+    /// synthetic video source. Lets the whole audio path be verified
+    /// without audio hardware.
+    Synthetic,
+}
+
+impl AudioMode {
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        let normalized: String = s
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match normalized.as_str() {
+            "off" | "none" | "no" => Ok(Self::Off),
+            "system" | "desktop" | "monitor" => Ok(Self::System),
+            "mic" | "microphone" | "voice" => Ok(Self::Mic),
+            "systemmic" | "both" | "mix" => Ok(Self::SystemMic),
+            "synthetic" | "test" | "tone" => Ok(Self::Synthetic),
+            other => Err(ConfigError::BadValue(format!(
+                "unknown audio mode '{other}' (want off|system|mic|both|synthetic)"
+            ))),
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::System => "system",
+            Self::Mic => "mic",
+            Self::SystemMic => "system+mic",
+            Self::Synthetic => "synthetic",
+        }
+    }
+    /// Whether WebRTC negotiation should include an audio m-line.
+    pub fn enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+    /// All labels for pick-lists (GUI).
+    pub fn all_labels() -> [&'static str; 5] {
+        ["off", "system", "mic", "system+mic", "synthetic"]
+    }
+}
+
+/// H.264 encoder backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum EncoderKind {
+    /// Hardware (VAAPI) when it probes OK on this machine, else libx264.
+    #[default]
+    Auto,
+    /// Always system libx264 (software).
+    Software,
+    /// Hardware VAAPI via ffmpeg `h264_vaapi`; falls back to software
+    /// (with a note) when the GPU/driver/ffmpeg path is unavailable.
+    Hardware,
+}
+
+impl EncoderKind {
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "software" | "sw" | "x264" | "libx264" => Ok(Self::Software),
+            "hardware" | "hw" | "vaapi" => Ok(Self::Hardware),
+            other => Err(ConfigError::BadValue(format!(
+                "unknown encoder '{other}' (want auto|software|hardware)"
+            ))),
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Software => "software",
+            Self::Hardware => "hardware",
+        }
+    }
+    pub fn all_labels() -> [&'static str; 3] {
+        ["auto", "software", "hardware"]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preset {
     pub name: &'static str,
@@ -49,6 +141,33 @@ pub const PRESETS: &[Preset] = &[
 impl Preset {
     pub fn by_name(name: &str) -> Option<&'static Preset> {
         PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Build (but do not yet validate) a custom preset from a base preset
+    /// with individual fields overridden — backs the CLI
+    /// `--width/--height/--fps/--bitrate-kbps` overrides. `name` is
+    /// synthesized from the final geometry, e.g. "custom-1280x720p30".
+    /// Leaked to `&'static` because `Preset.name` is a `&'static str`;
+    /// presets are created once at startup, so this is bounded.
+    pub fn custom(
+        base: &Preset,
+        width: Option<u32>,
+        height: Option<u32>,
+        fps: Option<u32>,
+        bitrate_kbps: Option<u32>,
+    ) -> Preset {
+        let w = width.unwrap_or(base.width);
+        let h = height.unwrap_or(base.height);
+        let f = fps.unwrap_or(base.fps);
+        let name: &'static str = Box::leak(format!("custom-{w}x{h}p{f}").into_boxed_str());
+        Preset {
+            name,
+            width: w,
+            height: h,
+            fps: f,
+            bitrate_kbps: bitrate_kbps.unwrap_or(base.bitrate_kbps),
+            jpeg_quality: base.jpeg_quality,
+        }
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.width < 16 || self.height < 16 || self.width > 7680 || self.height > 4320 {
@@ -87,6 +206,16 @@ impl Preset {
     }
 }
 
+fn default_audio() -> AudioMode {
+    AudioMode::SystemMic
+}
+fn default_encoder() -> EncoderKind {
+    EncoderKind::Auto
+}
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub port: u16,
@@ -94,7 +223,20 @@ pub struct Settings {
     pub preset: String,
     pub source: SourceKind,
     /// Optional join PIN. `None` = anyone on the LAN may view.
+    #[serde(default)]
     pub pin: Option<String>,
+    /// Audio to send with the video (Phase 2). Absent in older config
+    /// files -> default_audio().
+    #[serde(default = "default_audio")]
+    pub audio: AudioMode,
+    /// H.264 encoder backend (Phase 2).
+    #[serde(default = "default_encoder")]
+    pub encoder: EncoderKind,
+    /// Include the mouse cursor in captured screen frames (Phase 2).
+    /// Wayland: portal CursorMode::EMBEDDED vs HIDDEN. X11/scrap never
+    /// draws a cursor into frames regardless of this setting.
+    #[serde(default = "default_true")]
+    pub show_cursor: bool,
 }
 
 impl Default for Settings {
@@ -105,7 +247,39 @@ impl Default for Settings {
             preset: "720p30".to_string(),
             source: SourceKind::Synthetic,
             pin: None,
+            audio: default_audio(),
+            encoder: default_encoder(),
+            show_cursor: true,
         }
+    }
+}
+
+/// Default on-disk settings file (next to wherever the app is launched;
+/// already covered by the repo `.gitignore`).
+pub const SETTINGS_PATH: &str = "config.toml";
+
+impl Settings {
+    /// Load settings from a TOML file. Missing file -> defaults (not an
+    /// error: first run). Unparsable file -> defaults with the error in
+    /// `note`, so a hand-edited mistake never bricks startup; validation
+    /// of field *values* still happens in `validate()` at start time.
+    pub fn load(path: &str) -> (Self, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<Settings>(&text) {
+                Ok(s) => (s, None),
+                Err(e) => (
+                    Self::default(),
+                    Some(format!("{path}: ignoring unparsable settings ({e})")),
+                ),
+            },
+            Err(_) => (Self::default(), None),
+        }
+    }
+
+    /// Persist settings to a TOML file (best-effort at call sites).
+    pub fn save(&self, path: &str) -> Result<(), String> {
+        let text = toml::to_string(self).map_err(|e| format!("serialize settings: {e}"))?;
+        std::fs::write(path, text).map_err(|e| format!("write {path}: {e}"))
     }
 }
 
@@ -195,6 +369,84 @@ mod tests {
         for k in [SourceKind::Synthetic, SourceKind::Screen] {
             assert_eq!(SourceKind::parse(k.label()).unwrap(), k);
         }
+    }
+
+    #[test]
+    fn audio_mode_parse_labels_roundtrip() {
+        for (s, want) in [
+            ("off", AudioMode::Off),
+            ("system", AudioMode::System),
+            ("mic", AudioMode::Mic),
+            ("system+mic", AudioMode::SystemMic),
+            ("both", AudioMode::SystemMic),
+            ("synthetic", AudioMode::Synthetic),
+        ] {
+            assert_eq!(AudioMode::parse(s).unwrap(), want);
+            assert_eq!(AudioMode::parse(want.label()).unwrap(), want);
+        }
+        assert!(AudioMode::parse("loud").is_err());
+        assert!(!AudioMode::Off.enabled());
+        assert!(AudioMode::SystemMic.enabled());
+    }
+
+    #[test]
+    fn encoder_kind_parse_labels_roundtrip() {
+        for (s, want) in [
+            ("auto", EncoderKind::Auto),
+            ("software", EncoderKind::Software),
+            ("x264", EncoderKind::Software),
+            ("hardware", EncoderKind::Hardware),
+            ("vaapi", EncoderKind::Hardware),
+        ] {
+            assert_eq!(EncoderKind::parse(s).unwrap(), want);
+            assert_eq!(EncoderKind::parse(want.label()).unwrap(), want);
+        }
+        assert!(EncoderKind::parse("nvenc-please").is_err());
+    }
+
+    #[test]
+    fn custom_preset_overrides_and_validates() {
+        let p = Preset::custom(&PRESETS[3], Some(1600), Some(900), Some(60), Some(6000));
+        assert_eq!((p.width, p.height, p.fps, p.bitrate_kbps), (1600, 900, 60, 6000));
+        assert_eq!(p.jpeg_quality, PRESETS[3].jpeg_quality, "quality inherited from base");
+        p.validate().expect("custom preset must validate");
+        // Partial override keeps the rest of the base.
+        let q = Preset::custom(&PRESETS[3], None, None, Some(24), None);
+        assert_eq!((q.width, q.height, q.fps), (1280, 720, 24));
+        // Odd dimension is rejected by the shared validation.
+        let bad = Preset::custom(&PRESETS[3], Some(1279), None, None, None);
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn settings_file_roundtrip_and_missing_file_defaults() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("streamcast-settings-test-{}.toml", std::process::id()));
+        let path = path.to_str().unwrap().to_string();
+        let _ = std::fs::remove_file(&path);
+
+        // Missing file -> defaults, no note.
+        let (s, note) = Settings::load(&path);
+        assert!(note.is_none());
+        assert_eq!(s.port, 8080);
+        assert_eq!(s.audio, AudioMode::SystemMic);
+        assert!(s.show_cursor);
+
+        let want = Settings {
+            pin: Some("9999".into()),
+            audio: AudioMode::Mic,
+            encoder: EncoderKind::Hardware,
+            show_cursor: false,
+            ..Default::default()
+        };
+        want.save(&path).expect("save settings");
+        let (got, note) = Settings::load(&path);
+        assert!(note.is_none(), "{note:?}");
+        assert_eq!(got.pin.as_deref(), Some("9999"));
+        assert_eq!(got.audio, AudioMode::Mic);
+        assert_eq!(got.encoder, EncoderKind::Hardware);
+        assert!(!got.show_cursor);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

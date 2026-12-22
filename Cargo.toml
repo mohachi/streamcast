@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 qrcode = { version = "0.14", features = ["svg"] }
 futures-util = "0.3"
+toml = "0.8"
 
 # Real screen capture (xcap). Optional so headless/CI builds work
 # without a display server; synthetic source is always available.
