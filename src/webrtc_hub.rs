@@ -95,6 +95,9 @@ async fn pacer_loop(
     mut rx: tokio::sync::mpsc::Receiver<(Arc<Packet>, Instant)>,
     out: broadcast::Sender<Arc<Packet>>,
     label: &'static str,
+    // Optional multicast tap: paced packets are also forwarded
+    // toward the LAN multicast sender (bounded, drop-on-full).
+    tap: Option<tokio::sync::mpsc::Sender<Arc<Packet>>>,
 ) {
     // A/B kill-switch for drift investigations:
     // STREAMCAST_NO_PACER=1 disables pacing entirely.
@@ -117,7 +120,10 @@ async fn pacer_loop(
                 tokio::time::sleep(due.duration_since(now)).await;
             }
         }
-        let _ = out.send(pkt);
+        let _ = out.send(Arc::clone(&pkt));
+        if let Some(tap) = &tap {
+            let _ = tap.try_send(pkt);
+        }
         if total >= 1024 && window_start.elapsed() >= Duration::from_secs(10) {
             tracing::debug!(
                 "hub pacer {label}: {total} pkts/10s, held {:.0}% (avg {:.1}ms, max {max_hold_ms}ms)",
@@ -292,6 +298,14 @@ pub struct WebrtcHub {
     low_paced_tx: tokio::sync::mpsc::Sender<(Arc<Packet>, Instant)>,
     audio_paced_tx: tokio::sync::mpsc::Sender<(Arc<Packet>, Instant)>,
     audio_enabled: bool,
+    /// Multicast tap queue (paced packets → LAN multicast sender
+    /// task). The receiver half is taken once by `start_multicast`.
+    #[cfg(feature = "multicast")]
+    multicast_rx: std::sync::Mutex<
+        Option<tokio::sync::mpsc::Receiver<Arc<Packet>>>,
+    >,
+    #[cfg(feature = "multicast")]
+    multicast_on: AtomicBool,
     media_clock: std::sync::Mutex<MediaClock>,
     low_media_clock: std::sync::Mutex<MediaClock>,
     viewers: std::sync::Mutex<HashMap<u64, ViewerEntry>>,
@@ -320,12 +334,22 @@ impl WebrtcHub {
         // One pacer task per tier, pacing hub departures on the
         // capture clock (see PACER_LEAD). Tasks live until every
         // paced_tx clone drops (hub drop closes the channels).
+        // Multicast tap channel (hi + audio pacers feed it; the
+        // low tier is a WebRTC-only optimization and is not tapped).
+        #[cfg(feature = "multicast")]
+        let (multicast_tx, multicast_rx) = tokio::sync::mpsc::channel(PACER_QUEUE);
+        #[cfg(feature = "multicast")]
+        let hi_tap = Some(multicast_tx.clone());
+        #[cfg(feature = "multicast")]
+        let audio_tap = Some(multicast_tx.clone());
+        #[cfg(not(feature = "multicast"))]
+        let (hi_tap, audio_tap) = (None, None);
         let (paced_tx, paced_rx) = tokio::sync::mpsc::channel(PACER_QUEUE);
-        handle.spawn(pacer_loop(paced_rx, packets.clone(), "video-hi"));
+        handle.spawn(pacer_loop(paced_rx, packets.clone(), "video-hi", hi_tap));
         let (low_paced_tx, low_paced_rx) = tokio::sync::mpsc::channel(PACER_QUEUE);
-        handle.spawn(pacer_loop(low_paced_rx, low_packets.clone(), "video-lo"));
+        handle.spawn(pacer_loop(low_paced_rx, low_packets.clone(), "video-lo", None));
         let (audio_paced_tx, audio_paced_rx) = tokio::sync::mpsc::channel(PACER_QUEUE);
-        handle.spawn(pacer_loop(audio_paced_rx, audio_packets.clone(), "audio"));
+        handle.spawn(pacer_loop(audio_paced_rx, audio_packets.clone(), "audio", audio_tap));
         Ok(Arc::new(Self {
             handle,
             runtime,
@@ -339,6 +363,10 @@ impl WebrtcHub {
             low_paced_tx,
             audio_paced_tx,
             audio_enabled,
+            #[cfg(feature = "multicast")]
+            multicast_rx: std::sync::Mutex::new(Some(multicast_rx)),
+            #[cfg(feature = "multicast")]
+            multicast_on: AtomicBool::new(false),
             media_clock: std::sync::Mutex::new(MediaClock::default()),
             low_media_clock: std::sync::Mutex::new(MediaClock::default()),
             viewers: std::sync::Mutex::new(HashMap::new()),
@@ -351,6 +379,42 @@ impl WebrtcHub {
 
     pub fn is_audio_enabled(&self) -> bool {
         self.audio_enabled
+    }
+
+    /// Whether the multicast tap is running (publisher should
+    /// encode even with zero WebRTC viewers).
+    #[cfg(feature = "multicast")]
+    pub fn multicast_active(&self) -> bool {
+        self.multicast_on.load(Ordering::Relaxed)
+    }
+
+    /// Start spraying paced RTP packets to a multicast group.
+    /// Takes the tap receiver exactly once; later calls are no-ops
+    /// returning Err. Encoding continues even if opening the
+    /// sender socket fails (WebRTC viewers are unaffected) — the
+    /// caller logs and carries on without multicast.
+    #[cfg(feature = "multicast")]
+    pub fn start_multicast(
+        &self,
+        cfg: crate::multicast::MulticastConfig,
+        interface: std::net::Ipv4Addr,
+    ) -> Result<(), String> {
+        let rx = self
+            .multicast_rx
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| "multicast already started".to_string())?;
+        crate::multicast::spawn_sender(&self.handle, rx, cfg, interface)
+            .map_err(|e| format!("multicast sender: {e}"))?;
+        self.multicast_on.store(true, Ordering::Relaxed);
+        tracing::info!(
+            "multicast publishing to {}:{} (iface {})",
+            cfg.group,
+            cfg.port,
+            interface
+        );
+        Ok(())
     }
 
     pub fn viewer_count(&self) -> usize {
@@ -395,7 +459,12 @@ impl WebrtcHub {
     /// (with their capture timestamp) to the pacer. Synchronous;
     /// called from the pipeline thread — never blocks (try_send).
     pub fn publish_access_unit(&self, annexb: &[u8], timestamp: Instant, duration: Duration) {
-        if annexb.is_empty() || self.packets.receiver_count() == 0 {
+        #[cfg(not(feature = "multicast"))]
+        let no_consumers = self.packets.receiver_count() == 0;
+        #[cfg(feature = "multicast")]
+        let no_consumers =
+            self.packets.receiver_count() == 0 && !self.multicast_active();
+        if annexb.is_empty() || no_consumers {
             return;
         }
         let samples = (duration.as_secs_f64() * 90000.0).max(1.0) as u32;
@@ -455,7 +524,12 @@ impl WebrtcHub {
     /// audio thread encodes in realtime, so this is within ~1 ms
     /// of the block's capture time).
     pub fn publish_audio_packet(&self, opus: &[u8], timestamp: Instant) {
-        if opus.is_empty() || self.audio_packets.receiver_count() == 0 {
+        #[cfg(not(feature = "multicast"))]
+        let no_consumers = self.audio_packets.receiver_count() == 0;
+        #[cfg(feature = "multicast")]
+        let no_consumers =
+            self.audio_packets.receiver_count() == 0 && !self.multicast_active();
+        if opus.is_empty() || no_consumers {
             return;
         }
         let packets = {
@@ -801,7 +875,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let (out, _) = broadcast::channel(16);
         let mut sub = out.subscribe();
-        tokio::spawn(pacer_loop(rx, out, "test"));
+        tokio::spawn(pacer_loop(rx, out, "test", None));
 
         let t0 = Instant::now();
         let send_t0 = Instant::now();
@@ -855,7 +929,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let (out, _) = broadcast::channel(16);
         let mut sub = out.subscribe();
-        tokio::spawn(pacer_loop(rx, out, "test"));
+        tokio::spawn(pacer_loop(rx, out, "test", None));
 
         let t0 = Instant::now() - Duration::from_secs(1);
         let send_t0 = Instant::now();

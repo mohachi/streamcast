@@ -23,3 +23,9 @@ pub mod audio;
 pub mod h264;
 #[cfg(feature = "webrtc")]
 pub mod webrtc_hub;
+#[cfg(feature = "multicast")]
+pub mod discovery;
+#[cfg(feature = "multicast")]
+pub mod multicast;
+#[cfg(all(feature = "multicast", feature = "webrtc"))]
+pub mod receiver;
