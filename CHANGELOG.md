@@ -35,6 +35,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stats: audio packet/byte counters and the active encoder backend
   in `/health`, `/stats`, the GUI, and WS stats messages; ICE
   candidates now carry their SDP mid/m-line index (audio m-line).
+- Phase 3A (native app-to-app transport): LAN multicast publishing
+  and discovery. The publisher's paced RTP stream (H.264 + Opus,
+  encoded once) is also sprayed to a per-stream group in
+  239.192.0.0/14 (TTL=1) via socket2, and advertised over mDNS-SD
+  (`_streamcast._udp.local.`, TXT carries multicast ip:port and
+  the browser URL) so native instances discover each other with
+  no manual addresses. A receiver module joins the group,
+  depacketizes (STAP-A/FU-A reassembly) into access units behind
+  a `VideoDecoder` trait; `examples/mcast_probe.rs` proves the
+  path end-to-end (discover → join → reassemble → decode). The
+  publisher now encodes even with zero browser viewers when
+  multicast is active. Follow-ups: egui grid shell (3C), Android
+  (3D), Windows/macOS capture (3B), iOS (3E).
 
 ### Fixed
 
