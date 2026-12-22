@@ -1,9 +1,14 @@
 //! streamcast binary entry point.
 //! Default: Iced GUI (feature `gui`). `--headless`: server only, useful
 //! for testing, services, and machines without a display.
+//!
+//! Settings come from `config.toml` (if present) with CLI flags
+//! overriding individual fields; the GUI writes its choices back to
+//! the file on Start.
 
 use clap::Parser;
-use streamcast::config::{Settings, SourceKind};
+use streamcast::config::{AudioMode, EncoderKind, Preset, Settings, SourceKind, SETTINGS_PATH};
+use streamcast::runtime::PipelineOpts;
 
 #[cfg(feature = "gui")]
 mod gui;
@@ -15,20 +20,41 @@ struct Args {
     #[arg(long)]
     headless: bool,
     /// Frame source: synthetic (test pattern) or screen (real display).
-    #[arg(long, default_value = "synthetic")]
-    source: String,
-    /// Preset: 1080p60 | 1080p30 | 720p60 | 720p30
-    #[arg(long, default_value = "720p30")]
-    preset: String,
+    #[arg(long)]
+    source: Option<String>,
+    /// Preset: 1080p60 | 1080p30 | 720p60 | 720p30.
+    #[arg(long)]
+    preset: Option<String>,
     /// TCP port for the viewer web server.
-    #[arg(long, default_value_t = 8080)]
-    port: u16,
+    #[arg(long)]
+    port: Option<u16>,
     /// Bind address.
-    #[arg(long, default_value = "0.0.0.0")]
-    bind: String,
+    #[arg(long)]
+    bind: Option<String>,
     /// Optional join PIN viewers must supply as ?pin=NNNN.
     #[arg(long)]
     pin: Option<String>,
+    /// Audio (WebRTC only): off | system | mic | both | synthetic.
+    #[arg(long)]
+    audio: Option<String>,
+    /// Video encoder: auto (VAAPI if available) | software | hardware.
+    #[arg(long)]
+    encoder: Option<String>,
+    /// Hide the mouse cursor in captured screen frames.
+    #[arg(long)]
+    no_cursor: bool,
+    /// Custom geometry overrides (headless): stream width.
+    #[arg(long)]
+    width: Option<u32>,
+    /// Custom geometry overrides (headless): stream height.
+    #[arg(long)]
+    height: Option<u32>,
+    /// Custom geometry overrides (headless): frames per second.
+    #[arg(long)]
+    fps: Option<u32>,
+    /// Custom geometry overrides (headless): video bitrate, kbps.
+    #[arg(long)]
+    bitrate_kbps: Option<u32>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -41,31 +67,78 @@ fn main() -> anyhow::Result<()> {
 
     if cfg!(debug_assertions) {
         tracing::warn!(
-            "DEBUG build: JPEG encoding is ~10x slower than release — latency will be seconds. \
+            "DEBUG build: encoding is ~10x slower than release — latency will be seconds. \
              Rebuild with `cargo run --release` for live streaming."
         );
     }
 
     let args = Args::parse();
-    let settings = Settings {
-        port: args.port,
-        bind: args.bind.clone(),
-        preset: args.preset.clone(),
-        source: SourceKind::parse(&args.source)?,
-        pin: args.pin.clone(),
+
+    // Base settings from config.toml (defaults when absent), CLI wins.
+    let (mut settings, note) = Settings::load(SETTINGS_PATH);
+    if let Some(n) = note {
+        tracing::warn!("{n}");
+    }
+    if let Some(v) = &args.source {
+        settings.source = SourceKind::parse(v)?;
+    }
+    if let Some(v) = &args.preset {
+        settings.preset = v.clone();
+    }
+    if let Some(v) = args.port {
+        settings.port = v;
+    }
+    if let Some(v) = &args.bind {
+        settings.bind = v.clone();
+    }
+    if let Some(v) = &args.pin {
+        settings.pin = if v.is_empty() { None } else { Some(v.clone()) };
+    }
+    if let Some(v) = &args.audio {
+        settings.audio = AudioMode::parse(v)?;
+    }
+    if let Some(v) = &args.encoder {
+        settings.encoder = EncoderKind::parse(v)?;
+    }
+    if args.no_cursor {
+        settings.show_cursor = false;
+    }
+    let base_preset = *settings.validate()?;
+
+    // Custom geometry (headless power feature; the GUI pick-list is
+    // preset-based and ignores these).
+    let has_custom = args.width.is_some()
+        || args.height.is_some()
+        || args.fps.is_some()
+        || args.bitrate_kbps.is_some();
+    let preset = if has_custom && args.headless {
+        let p = Preset::custom(&base_preset, args.width, args.height, args.fps, args.bitrate_kbps);
+        p.validate()?;
+        p
+    } else {
+        base_preset
     };
-    let preset = *settings.validate()?;
+    if has_custom && !args.headless {
+        tracing::warn!("--width/--height/--fps/--bitrate-kbps apply in headless mode only; ignoring in GUI");
+    }
+
+    let opts = PipelineOpts {
+        show_cursor: settings.show_cursor,
+        audio: settings.audio,
+        encoder: settings.encoder,
+    };
 
     if args.headless {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
         rt.block_on(streamcast::runtime::run_headless(
-            args.bind,
-            args.port,
+            settings.bind.clone(),
+            settings.port,
             preset,
             settings.source,
-            args.pin,
+            settings.pin.clone(),
+            opts,
         ))
     } else {
         #[cfg(feature = "gui")]

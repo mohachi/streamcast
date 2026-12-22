@@ -6,8 +6,8 @@
 //! subscription, which cancels the server future and joins the
 //! pipeline thread via `PipelineHandle`'s `Drop`.
 
-use streamcast::config::{Preset, Settings, SourceKind, PRESETS};
-use streamcast::runtime::spawn_pipeline;
+use streamcast::config::{AudioMode, EncoderKind, Preset, Settings, SourceKind, PRESETS, SETTINGS_PATH};
+use streamcast::runtime::{spawn_pipeline, PipelineOpts};
 use streamcast::server::{build_router, AppState};
 use streamcast::stats::{Stats, StatsSnapshot};
 use futures_util::SinkExt;
@@ -20,6 +20,9 @@ use std::time::Duration;
 pub enum Message {
     PresetSelected(String),
     SourceSelected(String),
+    AudioSelected(String),
+    EncoderSelected(String),
+    CursorToggled,
     Toggle,
     CopyUrl,
     Stats(StatsSnapshot),
@@ -38,6 +41,9 @@ struct StreamCfg {
     preset: String,
     source: SourceKind,
     pin: Option<String>,
+    audio: AudioMode,
+    encoder: EncoderKind,
+    show_cursor: bool,
 }
 
 pub struct App {
@@ -46,6 +52,9 @@ pub struct App {
     pin: Option<String>,
     preset: String,
     source: SourceKind,
+    audio: AudioMode,
+    encoder: EncoderKind,
+    show_cursor: bool,
     running: bool,
     run_id: u64,
     join_url: String,
@@ -62,6 +71,9 @@ impl App {
             pin: settings.pin,
             preset: settings.preset,
             source: settings.source,
+            audio: settings.audio,
+            encoder: settings.encoder,
+            show_cursor: settings.show_cursor,
             running: false,
             run_id: 0,
             join_url: String::new(),
@@ -79,8 +91,12 @@ impl App {
             preset: self.preset.clone(),
             source: self.source,
             pin: self.pin.clone(),
+            audio: self.audio,
+            encoder: self.encoder,
+            show_cursor: self.show_cursor,
         }
     }
+
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
@@ -95,6 +111,28 @@ impl App {
                     if let Ok(kind) = SourceKind::parse(&s) {
                         self.source = kind;
                     }
+                }
+                Task::none()
+            }
+            Message::AudioSelected(s) => {
+                if !self.running {
+                    if let Ok(mode) = AudioMode::parse(&s) {
+                        self.audio = mode;
+                    }
+                }
+                Task::none()
+            }
+            Message::EncoderSelected(s) => {
+                if !self.running {
+                    if let Ok(kind) = EncoderKind::parse(&s) {
+                        self.encoder = kind;
+                    }
+                }
+                Task::none()
+            }
+            Message::CursorToggled => {
+                if !self.running {
+                    self.show_cursor = !self.show_cursor;
                 }
                 Task::none()
             }
@@ -159,6 +197,24 @@ impl App {
                 pick_list(source_names, Some(self.source.label().to_string()), Message::SourceSelected),
             ]
             .spacing(8),
+            row![
+                text("Audio:"),
+                pick_list(
+                    AudioMode::all_labels().iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    Some(self.audio.label().to_string()),
+                    Message::AudioSelected,
+                ),
+                text("Encoder:"),
+                pick_list(
+                    EncoderKind::all_labels().iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    Some(self.encoder.label().to_string()),
+                    Message::EncoderSelected,
+                ),
+                button(if self.show_cursor { "Cursor: shown" } else { "Cursor: hidden" })
+                    .on_press(Message::CursorToggled)
+                    .padding(6),
+            ]
+            .spacing(8),
             button(if self.running { "Stop streaming" } else { "Start streaming" })
                 .on_press(Message::Toggle)
                 .padding(10),
@@ -220,6 +276,15 @@ pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
             "Frames: {} captured, {} encoded, {} dropped",
             s.frames_captured, s.frames_encoded, s.frames_dropped
         ),
+        format!(
+            "Encoder: {}{}",
+            if s.encoder_label.is_empty() { "(starting…)" } else { &s.encoder_label },
+            if s.audio_enabled {
+                format!(" · Audio: {} packets ({} KB)", s.audio_packets, s.audio_bytes / 1024)
+            } else {
+                " · Audio: off".to_string()
+            }
+        ),
         format!("Uptime: {} s", s.uptime_secs),
     ]
 }
@@ -229,6 +294,23 @@ pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
 fn worker(cfg: &StreamCfg) -> impl iced::futures::Stream<Item = Message> {
     let cfg = cfg.clone();
     iced::stream::channel(64, async move |mut output| {
+        // Phase 2: persist choices to config.toml when a stream
+        // actually starts, so the next launch starts where this one
+        // left off. (In the worker, not `update`, so unit tests that
+        // toggle Start don't write files.)
+        let to_save = Settings {
+            port: cfg.port,
+            bind: cfg.bind.clone(),
+            preset: cfg.preset.clone(),
+            source: cfg.source,
+            pin: cfg.pin.clone(),
+            audio: cfg.audio,
+            encoder: cfg.encoder,
+            show_cursor: cfg.show_cursor,
+        };
+        if let Err(e) = to_save.save(SETTINGS_PATH) {
+            tracing::warn!("could not save settings: {e}");
+        }
         let preset: Preset = match Preset::by_name(&cfg.preset) {
             Some(p) => *p,
             None => {
@@ -250,11 +332,21 @@ fn worker(cfg: &StreamCfg) -> impl iced::futures::Stream<Item = Message> {
             streamcast::webrtc_hub::WebrtcHub::new(
                 tokio::runtime::Handle::current(),
                 Arc::clone(&stats),
+                cfg.audio.enabled(),
             )
             .map_err(|e| tracing::warn!("webrtc disabled: {e}"))
             .ok(),
         );
-        let pipeline = spawn_pipeline(state.clone(), preset, cfg.source);
+        let pipeline = spawn_pipeline(
+            state.clone(),
+            preset,
+            cfg.source,
+            PipelineOpts {
+                show_cursor: cfg.show_cursor,
+                audio: cfg.audio,
+                encoder: cfg.encoder,
+            },
+        );
         if let Some(note) = &pipeline.fallback_note {
             let _ = output.send(Message::Note(note.clone())).await;
         }
@@ -326,6 +418,10 @@ mod tests {
             running: true,
             viewers: 3,
             webrtc_viewers: 2,
+            audio_packets: 1500,
+            audio_bytes: 320_000,
+            audio_enabled: true,
+            encoder_label: "h264_vaapi".into(),
             width: 1280,
             height: 720,
             target_fps: 30,
@@ -385,6 +481,31 @@ mod tests {
     }
 
     #[test]
+    fn phase2_settings_default_from_settings_and_lock_while_running() {
+        let mut app = App::new(test_settings());
+        assert_eq!(app.audio, AudioMode::SystemMic);
+        assert_eq!(app.encoder, EncoderKind::Auto);
+        assert!(app.show_cursor);
+
+        let _ = app.update(Message::AudioSelected("mic".into()));
+        assert_eq!(app.audio, AudioMode::Mic);
+        let _ = app.update(Message::EncoderSelected("hardware".into()));
+        assert_eq!(app.encoder, EncoderKind::Hardware);
+        let _ = app.update(Message::CursorToggled);
+        assert!(!app.show_cursor);
+
+        let _ = app.update(Message::Toggle);
+        let _ = app.update(Message::AudioSelected("off".into()));
+        assert_eq!(app.audio, AudioMode::Mic, "audio must not change mid-stream");
+        let _ = app.update(Message::CursorToggled);
+        assert!(!app.show_cursor, "cursor must not change mid-stream");
+        let cfg = app.stream_cfg();
+        assert_eq!(cfg.audio, AudioMode::Mic);
+        assert_eq!(cfg.encoder, EncoderKind::Hardware);
+        assert!(!cfg.show_cursor);
+    }
+
+    #[test]
     fn stats_summary_includes_key_figures() {
         let lines = stats_summary(&snap());
         let joined = lines.join("\n");
@@ -392,5 +513,7 @@ mod tests {
         assert!(joined.contains("Viewers: 3"), "{joined}");
         assert!(joined.contains("1280x720"), "{joined}");
         assert!(joined.contains("880 encoded"), "{joined}");
+        assert!(joined.contains("h264_vaapi"), "{joined}");
+        assert!(joined.contains("1500 packets"), "{joined}");
     }
 }
