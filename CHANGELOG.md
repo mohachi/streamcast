@@ -6,6 +6,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Phase 2: audio over WebRTC (Opus, 48 kHz stereo, 20 ms frames via
+  libopus). Modes `--audio off|system|mic|both|synthetic` (GUI picker,
+  default system+mic): system output and microphone are captured via
+  `parec` (PipeWire-Pulse monitor/source), mixed with clamping, and
+  fanned out per-viewer like video. Unavailable legs fall back to
+  silence with a note. Viewer gets an "Enable sound" button
+  (autoplay policy) and audio stats.
+- Cursor toggle (`--no-cursor` / GUI button): Wayland portal switches
+  `CursorMode::EMBEDDED` ↔ `HIDDEN`; the synthetic pattern draws (or
+  omits) its animated cursor accordingly.
+- Per-viewer quality: the viewer's quality selector sends
+  `set_quality`; MJPEG viewers get a private JPEG re-encode at that
+  quality from a raw-frame hub, WebRTC viewers below the threshold
+  switch live to an on-demand half-resolution low tier (quarter
+  bitrate) with forced keyframes.
+- Hardware encode: `--encoder auto|software|hardware` — VAAPI via an
+  ffmpeg `h264_vaapi` subprocess (rawvideo in, Annex-B out, AUD-split
+  access units, process restart on keyframe requests). The encoder
+  probes itself at startup and falls back to libx264 with a note when
+  no VAAPI driver/device is present.
+- Custom headless geometry: `--width/--height/--fps/--bitrate-kbps`
+  override the preset (validated like builtin presets).
+- Settings persistence: `config.toml` (loaded at startup, CLI flags
+  override, GUI saves on Start).
+- Stats: audio packet/byte counters and the active encoder backend
+  in `/health`, `/stats`, the GUI, and WS stats messages; ICE
+  candidates now carry their SDP mid/m-line index (audio m-line).
+
+### Fixed
+
+- Viewer page dead on arrival ("connecting…" forever on phones): a
+  stray extra `}` in the Phase 2 audio-stats edit made the whole
+  viewer script a SyntaxError, so it never even opened the WebSocket.
+  Added a bracket-balance regression test for the embedded script and
+  fixed the audio stats line (Chrome audio stats have no
+  `framesDecoded`; now shows received packets).
+- VAAPI encoder probe always failed (fell back to libx264 even with a
+  working driver): `h264_vaapi` holds the first frame before emitting
+  an access unit and the AUD splitter needs the next AU's delimiter,
+  so the one-frame probe could never succeed. Probe now feeds frames
+  until an AU arrives.
+- ~2 s to first frame and freezing at stream start: the join IDR was
+  published before ICE/DTLS bound the viewer's track, write failures
+  dropped it, and the viewer starved on P-frames until the next GOP
+  keyframe (Chrome PLI loop). Forwarders now retry writes briefly
+  and the hub forces a fresh keyframe on `Connected`.
+- False adaptive step-downs and stalls: encoder (re)creation probing
+  blocked the pipeline thread and spiked the encode-time EMA (e.g.
+  permanent 720p→540p after 68 ms). VAAPI creation is now probe-free
+  with a no-output watchdog + software fallback; step-down cooldown
+  resets on creation.
+- Wasted encode budget: JPEG was encoded every frame even with zero
+  MJPEG viewers. The pipeline now encodes JPEG only while a viewer
+  is on the MJPEG path (frame age at 720p30: 38 ms → 12 ms).
+- RTP timestamps now use actual capture cadence instead of the fixed
+  preset interval, keeping browser jitter buffers honest.
+- Sender stuck at ~17 fps on 1080p60 (blurry step-down box, choppy
+  clock): the per-frame CPU resize (1920×1080→1440×810 measured at
+  ~50 ms) capped the pipeline, while the adaptive step-down signal
+  (timed after the resize, and excluding the now-asynchronous VAAPI
+  handoff) read 0.5 ms and never stepped down further. The pipeline
+  now times from before any resize, skips the CPU resize entirely on
+  the VAAPI path (GPU `scale_vaapi` from the full capture frame),
+  and lazy-resizes only for MJPEG/software paths. VAAPI rate control
+  is pinned to CBR with `maxrate = bitrate` (measured output locks
+  to target, e.g. 2.50 Mbps @720p30, 8.0 Mbps @1080p60).
+- Growing behind-live lag after any stall (phone clock test drifts
+  further every hiccup): Chrome sheds buffered lag only slowly (or
+  never without jitter-buffer-target support), so stalls accumulated.
+  The viewer now watches instantaneous jitter-buffer delay and
+  renegotiates a fresh session at the live edge when >300 ms behind
+  for two consecutive seconds. VAAPI stdin also moved behind a
+  writer thread so ffmpeg hiccups can never block the pipeline.
+- Phone browsers showed no picture until tapping "Enable sound":
+  unmuted autoplay is blocked there, leaving the video paused (and
+  accruing behind-live lag) until a user gesture. The viewer now
+  starts muted (autoplay allowed, frames flow immediately) and the
+  button unmutes on tap; it also caps the receiver jitter buffer
+  where supported and its stats line now shows live bitrate and
+  jitter-buffer delay instead of a cumulative average.
+- Growing lag / clock drift on the phone viewer (≈ +1.5 ms/s on
+  Ethernet with audio on *or* off): encoder output arrives in
+  bursts (VAAPI/ffmpeg batching, bursty capture delivery), which
+  biases Chrome's clock-skew estimator into steadily increasing
+  behind-live lag. The hub now paces departures once per tier on
+  the *absolute* capture clock — each packet is released at
+  `captured_at + lead`, where the lead adapts to the measured
+  capture→publish delay (EWMA + 30 ms, clamped 50–150 ms); overdue
+  packets go immediately. (A chained per-viewer pacer was tried
+  first and measured to be worse: it integrates arrival jitter
+  into a random-walking departure phase and froze Chrome's
+  decoder after ~15 s at 1080p60.) Pacing activity is logged at
+  debug (`hub pacer ...`), and `STREAMCAST_NO_PACER=1` disables it
+  for A/B tests. Relatedly, each AU's RTP duration is now derived
+  from successive AU capture timestamps instead of reusing the
+  current frame's delta for every AU in a VAAPI batch, which
+  systematically over-advanced media time (~0.2 ms/frame).
+- Audio pacing drift: the audio thread reset its 20 ms schedule
+  (`next = now`) whenever it fell behind, permanently shifting
+  publish cadence vs the fixed 960-sample RTP increments. It now
+  keeps the schedule and lets buffered blocks catch up (resync
+  only after a >1 s stall).
+- Wayland capture copy: the BGRA→RGBA swizzle is now single-pass
+  (memcpy fast path for no-swap formats, u32 SWAR byte-swap
+  otherwise; 1920×1080 BGRA ≈2.6 ms → ≈1.9 ms/frame) and
+  `captured_at` is stamped at buffer dequeue *before* the copy
+  instead of after. The PipeWire callback also now counts
+  produced vs overwritten-unconsumed frames and logs production
+  rate/avg swizzle time at debug (`pipewire production: ...`),
+  which distinguishes a portal-side delivery cap from
+  consumption-side limits (the ~26 fps seen on Hyprland/xdph is
+  still under investigation; synthetic-source runs sustain the
+  full preset rate).
+
 ## [0.1.0] - 2026-12-19
 
 Initial release: LAN screen sharing from a Rust/Iced host app to
