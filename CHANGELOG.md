@@ -88,6 +88,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fine-tuning batch: exited streams now disappear from every shell
+  and static screens no longer stream seconds behind.
+  - Discovery removals never matched: mdns-sd's
+    `ServiceRemoved` is `(type_domain, instance_fullname)` in
+    practice, but the browse thread took the first field as the
+    fullname, so `Removed("_streamcast._udp.local.")` matched no
+    tile/entry and exited publishers stacked forever. The browses
+    now map fullname → TXT instance id (the key shells use) and a
+    150 s staleness expiry synthesizes removals for crashed
+    publishers that never withdrew.
+  - Graceful exits actually withdraw now: `Advertiser::unregister`
+    waits for mdns-sd to finish sending goodbye records, and
+    `PipelineHandle::stop_and_wait` keeps the process alive until
+    the pipeline thread has done it (headless Ctrl-C and window
+    close; the Stop button keeps the async detach).
+  - ~2 s lag on a static screen: Wayland capture is damage-driven,
+    and the VAAPI encoder holds a frame until the next one arrives
+    (the AUD splitter releases an AU only when the NEXT AU's
+    delimiter shows up), so each frame waited for the next screen
+    change. The pipeline now waits at most one frame interval for
+    a capture (`FrameSource::next_frame_timeout`) and, when H.264
+    consumers exist but the screen is idle, re-encodes the last
+    frame as a duplicate tick: identical P-frames are tiny, the
+    encoder FIFO stays drained and the RTP clock runs at wall
+    rate. Duplicates skip the MJPEG encode.
+  - Android: the screen no longer sleeps while watching
+    (`FLAG_KEEP_SCREEN_ON`), a stream that exits stops the viewer
+    and blanks the last frame (TextureView hidden; previously the
+    frozen frame stayed visible), decoded frames are drained on
+    receive timeouts too (a decoded frame used to wait for the
+    NEXT AU before being rendered), and the sticky publish
+    notification is tappable with explicit **Open** and **Stop**
+    actions (activity `singleTop` + `onNewIntent`; Stop routes to
+    `stopPublish`).
+  - egui: a watched tile that goes silent for 5 s clears back to
+    "Waiting for video…" instead of freezing on its last frame.
 - Viewer page dead on arrival ("connecting…" forever on phones): a
   stray extra `}` in the Phase 2 audio-stats edit made the whole
   viewer script a SyntaxError, so it never even opened the WebSocket.
