@@ -34,13 +34,13 @@ async-trait = { version = "0.1", optional = true }
 rtc = { version = "=0.21.4", optional = true }
 
 # Iced GUI. Optional so `--no-default-features` builds a headless server.
-iced = { version = "0.14", features = ["tokio", "image", "svg"], optional = true }
+eframe = { version = "0.32", optional = true, features = ["wgpu"] }
 socket2 = { version = "0.6.7", optional = true }
 mdns-sd = { version = "0.23.1", optional = true }
 
 [features]
 default = ["gui", "capture-xcap", "capture-wayland", "webrtc", "x264", "multicast"]
-gui = ["dep:iced"]
+gui = ["dep:eframe"]
 capture-xcap = ["dep:scrap"]
 capture-wayland = ["dep:ashpd", "dep:pipewire"]
 webrtc = ["dep:webrtc", "dep:rtc", "dep:async-trait"]
