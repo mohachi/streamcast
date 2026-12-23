@@ -213,6 +213,12 @@ pub fn joined_socket(
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
+    // Large receive buffer: 1080p60 keyframe bursts are hundreds
+    // of KB sent back-to-back; at the ~208 KB system default the
+    // kernel drops the tail whenever the receiver task is busy
+    // (e.g. decoding on a weak phone SoC), killing whole AUs.
+    // Best-effort: the OS caps this at rmem_max.
+    let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
     socket.bind(&socket2::SockAddr::from(SocketAddrV4::new(
         Ipv4Addr::UNSPECIFIED,
         port,
