@@ -1,10 +1,13 @@
 package app.streamcast
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.SurfaceTexture
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
@@ -15,26 +18,44 @@ import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.util.Log
+import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Phase 3D Android shell (MVP):
- * - View: mDNS discovery (Rust core) → tap a stream → multicast
- *   receive (Rust core) → MediaCodec decode to a TextureView.
- * - Publish: MediaProjection capture → MediaCodec H.264 encoder
- *   → feed access units into the Rust core (packetize/pacer →
- *   multicast group + WebRTC hub). Audio publish is not wired
- *   yet (core created with audio disabled); received Opus is
- *   counted and dropped for now.
+ * Phase 3D Android shell, chat-app-style UI:
+ * - Home: pinned "You" card with ONE toggling action button
+ *   ("Go live" opens a settings panel with preset/audio/encoder;
+ *   while publishing the same button reads "Stop"), the nearby
+ *   streams list and a broadcast FAB.
+ * - Viewer: full-screen video overlay (top bar with name/LIVE,
+ *   bottom bar with Stop watching), auto-shown when a stream is
+ *   opened.
+ *
+ * Under the hood (unchanged):
+ * - View: mDNS discovery (Rust core) -> multicast receive (Rust
+ *   core) -> MediaCodec decode to a TextureView.
+ * - Publish: MediaProjection capture -> MediaCodec H.264 encoder
+ *   -> feed access units into the Rust core (packetize/pacer ->
+ *   multicast group + WebRTC hub). Audio publish is not wired yet
+ *   (core created with audio disabled); received Opus is counted
+ *   and dropped for now.
+ *
+ * Deliberately dependency-free: platform views styled to look like
+ * the Material 3 mockup (no AndroidX / Material artifacts), so the
+ * Gradle build stays offline-capable.
  */
 class MainActivity : Activity() {
 
@@ -43,16 +64,49 @@ class MainActivity : Activity() {
         private const val REQ_PROJECTION = 1001
         /** Intent extra from the sticky notification's Stop action. */
         const val EXTRA_STOP_PUBLISH = "app.streamcast.STOP_PUBLISH"
+
+        // Design tokens (mirror ui-mockups / the egui shell).
+        private val COL_BG = Color.parseColor("#0E1116")
+        private val COL_SURFACE = Color.parseColor("#171C23")
+        private val COL_RAISED = Color.parseColor("#1E242D")
+        private val COL_LINE = Color.parseColor("#2A313C")
+        private val COL_TEXT = Color.parseColor("#E8EDF4")
+        private val COL_MUTED = Color.parseColor("#8B95A5")
+        private val COL_ACCENT = Color.parseColor("#3D7BFD")
+        private val COL_ACCENT_SOFT = Color.parseColor("#1E2C4D")
+        private val COL_ACCENT_TEXT = Color.parseColor("#9DBEFF")
+        private val COL_LIVE = Color.parseColor("#FF4D57")
+        private val COL_LIVE_SOFT = Color.parseColor("#3A1B20")
+        private val AVATAR_COLORS = intArrayOf(
+            Color.parseColor("#4C6FFF"),
+            Color.parseColor("#A66BFF"),
+            Color.parseColor("#14B8A6"),
+            Color.parseColor("#F59E0B"),
+            Color.parseColor("#E85D8A"),
+            Color.parseColor("#3DBFFF"),
+        )
+        private val PRESETS = arrayOf("1080p60", "1080p30", "720p60", "720p30")
     }
 
     private lateinit var core: Core
     private var multicastLock: WifiManager.MulticastLock? = null
     private val running = AtomicBoolean(true)
 
+    // ---------- home / shared UI ----------
+    private lateinit var homeRoot: LinearLayout
     private lateinit var statusView: TextView
     private lateinit var streamsLayout: LinearLayout
+    private lateinit var emptyView: LinearLayout
+    private lateinit var youActionBtn: TextView
+    private lateinit var youLiveBadge: TextView
+    private lateinit var youSub: TextView
+
+    // ---------- viewer overlay ----------
+    private lateinit var viewerRoot: FrameLayout
+    private lateinit var viewerName: TextView
+    private lateinit var viewerMeta: TextView
+    private lateinit var viewerStats: TextView
     private lateinit var textureView: TextureView
-    private lateinit var shareButton: Button
 
     // Receiver state
     @Volatile private var surface: Surface? = null
@@ -61,7 +115,7 @@ class MainActivity : Activity() {
     /** Instance id of the stream being viewed (null when idle). */
     @Volatile private var viewingId: String? = null
     private var decoder: MediaCodec? = null
-    private var decoderLock = Any()
+    private val decoderLock = Any()
     private var firstRtpTs: UInt? = null
 
     // Publisher state
@@ -75,10 +129,18 @@ class MainActivity : Activity() {
     // kept and reused across publish/stop cycles; a second
     // startPublish would otherwise throw "multicast already started".
     private var publishDest: String? = null
+    /** Preset chosen in the Go-live panel (applies to capture size,
+     *  encoder fps and bitrate). */
+    private var publishPreset = "720p30"
 
     private data class StreamEntry(val id: String, val name: String, val group: String, val port: Int)
+    private data class PublishFormat(val maxDim: Int, val fps: Int, val bitrate: Int)
 
     private val streams = LinkedHashMap<String, StreamEntry>()
+
+    // ===================================================================
+    // Lifecycle
+    // ===================================================================
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -91,56 +153,8 @@ class MainActivity : Activity() {
             acquire()
         }
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-        }
-        statusView = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            text = "streamcast — discovering LAN streams… (own id ${core.instanceId().take(6)})"
-            setPadding(24, 24, 24, 8)
-        }
-        streamsLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        // TextureView (not SurfaceView): on this MTK/MIUI device
-        // SurfaceView frames queued at 30 fps yet rendered pure
-        // black (hole-punching/compositing path); TextureView
-        // composites as a regular GPU texture and avoids it.
-        textureView = TextureView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 720
-            )
-            // No setBackgroundColor: TextureView rejects background
-            // drawables (root layout behind it is already black).
-            // Hidden until a stream is being viewed (and hidden
-            // again on stream exit, so the last frame doesn't
-            // linger — the black root behind shows instead).
-            visibility = View.GONE
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    this@MainActivity.surfaceTexture = st
-                    Log.i(TAG, "texture available ${w}x${h}")
-                }
-
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    this@MainActivity.surfaceTexture = null
-                    stopReceiving()
-                    return true
-                }
-
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-            }
-        }
-        shareButton = Button(this).apply {
-            text = "Share my screen"
-            setOnClickListener { if (publishing) stopPublish() else startPublish() }
-        }
-        root.addView(statusView)
-        root.addView(streamsLayout)
-        root.addView(textureView)
-        root.addView(shareButton)
-        setContentView(root)
+        setContentView(buildRoot())
+        updateYouCard()
 
         startDiscoveryLoop()
         handleIntent(intent)
@@ -161,6 +175,16 @@ class MainActivity : Activity() {
         }
     }
 
+    @Deprecated("Platform back: close the viewer first, then leave.")
+    override fun onBackPressed() {
+        if (::viewerRoot.isInitialized && viewerRoot.visibility == View.VISIBLE) {
+            stopReceiving()
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
+    }
+
     override fun onDestroy() {
         running.set(false)
         stopPublishInternal()
@@ -171,7 +195,351 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    // ---------- discovery ----------
+    // ===================================================================
+    // UI construction (platform views, Material-3 look)
+    // ===================================================================
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun rounded(fill: Int, radiusDp: Int, strokeColor: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+            if (strokeColor != null) setStroke(dp(1), strokeColor)
+        }
+
+    private fun tv(text: String, sizeSp: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = sizeSp
+            setTextColor(color)
+            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+
+    private fun avatarView(name: String, id: String, sizeDp: Int): TextView =
+        TextView(this).apply {
+            text = name.take(1).uppercase()
+            textSize = (sizeDp * 0.36f)
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = rounded(avatarColor(id), sizeDp * 3 / 10)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
+
+    private fun avatarColor(id: String): Int {
+        var h = 0
+        for (c in id) h = h * 31 + c.code
+        return AVATAR_COLORS[(h and 0x7fffffff) % AVATAR_COLORS.size]
+    }
+
+    private fun liveBadge(): TextView =
+        tv("● LIVE", 9f, COL_LIVE, true).apply { setPadding(dp(2), 0, dp(2), 0) }
+
+    private fun buildRoot(): FrameLayout {
+        val root = FrameLayout(this)
+        root.setBackgroundColor(COL_BG)
+
+        // ---------- home ----------
+        homeRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(homeRoot, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        // App bar: brand glyph + name + LAN ip.
+        val appBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(10))
+        }
+        val glyph = tv("◉", 13f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(COL_ACCENT, 7)
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+        }
+        appBar.addView(glyph)
+        appBar.addView(tv("streamcast", 17f, COL_TEXT, true).apply { setPadding(dp(9), 0, 0, 0) })
+        appBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        appBar.addView(tv(core.lanIp(), 10f, COL_MUTED))
+        homeRoot.addView(appBar)
+
+        // Scrollable content.
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(4), dp(14), dp(90))
+        }
+        scroll.addView(content)
+        homeRoot.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // "You" card: thumbnail + name + ONE toggling action button.
+        val youCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = rounded(COL_RAISED, 14, COL_LINE)
+        }
+        val thumb = FrameLayout(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#0D1524"), Color.parseColor("#131B2B"))
+            ).apply { cornerRadius = dp(8).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(dp(88), dp(52))
+        }
+        youLiveBadge = tv("LIVE", 7f, Color.WHITE, true).apply {
+            setBackgroundColor(COL_LIVE)
+            setPadding(dp(4), dp(1), dp(4), dp(1))
+            visibility = View.GONE
+        }
+        thumb.addView(youLiveBadge, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.TOP or Gravity.START; leftMargin = dp(6); topMargin = dp(5) })
+        thumb.addView(View(this).apply {
+            setBackground(rounded(Color.parseColor("#1B2434"), 3, Color.parseColor("#33405A")))
+        }, FrameLayout.LayoutParams(dp(48), dp(24)).apply {
+            gravity = Gravity.BOTTOM or Gravity.START; leftMargin = dp(10); bottomMargin = dp(7)
+        })
+        youCard.addView(thumb)
+
+        val youCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, dp(8), 0)
+        }
+        youCol.addView(tv("You", 13f, COL_TEXT, true))
+        youSub = tv(core.advertisedName(), 10f, COL_MUTED)
+        youCol.addView(youSub)
+        youCard.addView(youCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        youActionBtn = tv("Go live", 11f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = rounded(COL_ACCENT, 9)
+            setOnClickListener { if (publishing) stopPublish() else showGoLivePanel() }
+        }
+        youCard.addView(youActionBtn)
+        content.addView(youCard)
+
+        statusView = tv("", 10.5f, COL_MUTED).apply { setPadding(dp(4), dp(6), dp(4), 0) }
+        content.addView(statusView)
+
+        content.addView(tv("NEARBY", 9.5f, COL_MUTED, true).apply {
+            letterSpacing = 0.13f
+            setPadding(dp(4), dp(14), dp(4), dp(8))
+        })
+
+        streamsLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(streamsLayout)
+
+        emptyView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(10), dp(4), 0)
+        }
+        emptyView.addView(tv("No streams found yet.", 13f, COL_TEXT, true))
+        emptyView.addView(tv(
+            "Start sharing, or open streamcast on another device on this network.",
+            11f, COL_MUTED).apply { setPadding(0, dp(3), 0, 0) })
+        content.addView(emptyView)
+
+        // Broadcast FAB.
+        val fab = tv("+", 24f, Color.WHITE).apply {
+            gravity = Gravity.CENTER
+            background = rounded(COL_ACCENT, 16)
+            elevation = dp(6).toFloat()
+            setOnClickListener { showGoLivePanel() }
+        }
+        root.addView(fab, FrameLayout.LayoutParams(dp(52), dp(52)).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            rightMargin = dp(18); bottomMargin = dp(22)
+        })
+
+        // ---------- viewer overlay ----------
+        viewerRoot = FrameLayout(this).apply { visibility = View.GONE }
+        root.addView(viewerRoot, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        val videoContainer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        viewerRoot.addView(videoContainer, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+        // TextureView (not SurfaceView): on this MTK/MIUI device
+        // SurfaceView frames queued at 30 fps yet rendered pure
+        // black (hole-punching/compositing path); TextureView
+        // composites as a regular GPU texture and avoids it.
+        textureView = TextureView(this).apply {
+            visibility = View.GONE
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    this@MainActivity.surfaceTexture = st
+                    Log.i(TAG, "texture available ${w}x${h}")
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    this@MainActivity.surfaceTexture = null
+                    stopReceiving()
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+        videoContainer.addView(textureView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+            Gravity.CENTER))
+
+        // Top bar over the video (gradient scrim).
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(26))
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#CC000000"), Color.TRANSPARENT))
+        }
+        topBar.addView(tv("‹", 20f, Color.WHITE).apply {
+            setPadding(dp(4), 0, dp(10), 0)
+            setOnClickListener { stopReceiving() }
+        })
+        viewerName = tv("", 12.5f, Color.WHITE, true)
+        topBar.addView(viewerName)
+        topBar.addView(liveBadge().apply { setPadding(dp(8), 0, 0, 0) })
+        topBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        viewerMeta = tv("", 10f, Color.parseColor("#A6AEB9"))
+        topBar.addView(viewerMeta)
+        viewerRoot.addView(topBar, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.TOP })
+
+        // Bottom control strip.
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(30), dp(12), dp(20))
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.TRANSPARENT, Color.parseColor("#CC000000")))
+        }
+        bottomBar.addView(tv("■  Stop watching", 10.5f, COL_LIVE, true).apply {
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = rounded(COL_LIVE_SOFT, 999, COL_LIVE)
+            setOnClickListener { stopReceiving() }
+        })
+        bottomBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        viewerStats = tv("", 9f, Color.parseColor("#99A3AF"))
+        bottomBar.addView(viewerStats)
+        viewerRoot.addView(bottomBar, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.BOTTOM })
+
+        return root
+    }
+
+    /** Single action button: never "Share" and "Stop" at once. */
+    private fun updateYouCard() {
+        runOnUiThread {
+            if (publishing) {
+                youActionBtn.text = "Stop"
+                youActionBtn.setTextColor(COL_LIVE)
+                youActionBtn.background = rounded(COL_LIVE_SOFT, 9, COL_LIVE)
+                youLiveBadge.visibility = View.VISIBLE
+                youSub.text = "streaming · $publishPreset"
+            } else {
+                youActionBtn.text = "Go live"
+                youActionBtn.setTextColor(Color.WHITE)
+                youActionBtn.background = rounded(COL_ACCENT, 9)
+                youLiveBadge.visibility = View.GONE
+                youSub.text = core.advertisedName()
+            }
+        }
+    }
+
+    // ===================================================================
+    // Go-live settings panel (preset / audio / encoder)
+    // ===================================================================
+
+    private fun showGoLivePanel() {
+        val dlg = Dialog(this)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+            background = rounded(COL_SURFACE, 16, COL_LINE)
+        }
+        panel.addView(tv("Go live", 18f, COL_TEXT, true))
+        panel.addView(tv("Pick your settings, then confirm the system capture prompt.",
+            11.5f, COL_MUTED).apply { setPadding(0, dp(4), 0, dp(12)) })
+
+        panel.addView(tv("Preset", 11f, COL_MUTED))
+        val chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(10))
+        }
+        val chips = ArrayList<TextView>()
+        fun styleChip(chip: TextView, on: Boolean) {
+            chip.background = rounded(if (on) COL_ACCENT_SOFT else COL_RAISED, 999,
+                if (on) COL_ACCENT else COL_LINE)
+            chip.setTextColor(if (on) COL_ACCENT_TEXT else COL_MUTED)
+        }
+        for (p in PRESETS) {
+            val chip = tv(p, 11f, COL_MUTED, true).apply {
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    publishPreset = p
+                    chips.forEach { styleChip(it, it.text == p) }
+                }
+            }
+            styleChip(chip, p == publishPreset)
+            chips.add(chip)
+            chipsRow.addView(chip)
+            chipsRow.addView(View(this), LinearLayout.LayoutParams(dp(6), 1))
+        }
+        panel.addView(chipsRow)
+
+        panel.addView(settingRow("Audio", "Off · not available on Android yet"))
+        panel.addView(settingRow("Encoder", "Auto · hardware AVC"))
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(14), 0, 0)
+        }
+        buttons.addView(tv("Cancel", 12.5f, COL_MUTED, true).apply {
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            background = rounded(COL_RAISED, 9)
+            setOnClickListener { dlg.dismiss() }
+        })
+        buttons.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
+        buttons.addView(tv("Start", 12.5f, Color.WHITE, true).apply {
+            setPadding(dp(18), dp(9), dp(18), dp(9))
+            background = rounded(COL_ACCENT, 9)
+            setOnClickListener {
+                dlg.dismiss()
+                startPublish()
+            }
+        })
+        panel.addView(buttons)
+
+        dlg.setContentView(panel)
+        dlg.show()
+        dlg.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+    }
+
+    private fun settingRow(label: String, value: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(7), 0, dp(7))
+            addView(tv(label, 12f, COL_TEXT))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(tv(value, 11f, COL_MUTED))
+        }
+
+    // ===================================================================
+    // Discovery
+    // ===================================================================
 
     private fun startDiscoveryLoop() {
         Thread {
@@ -238,28 +606,39 @@ class MainActivity : Activity() {
 
     private fun rebuildStreamList() {
         streamsLayout.removeAllViews()
-        if (streams.isEmpty()) {
-            streamsLayout.addView(TextView(this).apply {
-                setTextColor(Color.GRAY)
-                text = "  (no streams found yet)"
-                setPadding(24, 8, 24, 8)
-            })
-            return
-        }
+        emptyView.visibility = if (streams.isEmpty()) View.VISIBLE else View.GONE
         for (entry in streams.values) {
-            val tv = TextView(this).apply {
-                setTextColor(Color.WHITE)
-                text = "▶ ${entry.name}  (${entry.group}:${entry.port})"
-                textSize = 18f
-                setPadding(24, 16, 24, 16)
-                setBackgroundColor(Color.parseColor("#222222"))
-                setOnClickListener { viewStream(entry) }
-            }
-            streamsLayout.addView(tv)
+            streamsLayout.addView(makeStreamCard(entry))
+            streamsLayout.addView(View(this).apply { setPadding(0, 0, 0, 0) },
+                LinearLayout.LayoutParams(1, dp(8)))
         }
     }
 
-    // ---------- viewing (multicast receive → MediaCodec → TextureView) ----------
+    private fun makeStreamCard(entry: StreamEntry): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = rounded(COL_SURFACE, 13, COL_LINE)
+            isClickable = true
+            setOnClickListener { viewStream(entry) }
+        }
+        card.addView(avatarView(entry.name, entry.id, 38))
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, dp(8), 0)
+        }
+        col.addView(tv(entry.name, 12.5f, COL_TEXT, true))
+        col.addView(tv("${entry.group}:${entry.port}", 9.5f, COL_MUTED))
+        card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(liveBadge())
+        card.addView(tv("›", 15f, COL_MUTED).apply { setPadding(dp(6), 0, 0, 0) })
+        return card
+    }
+
+    // ===================================================================
+    // Viewing (multicast receive → MediaCodec → TextureView)
+    // ===================================================================
 
     private fun viewStream(entry: StreamEntry) {
         stopReceiving()
@@ -275,7 +654,12 @@ class MainActivity : Activity() {
         // Keep the screen on while watching (don't lock mid-stream);
         // cleared in stopReceiving.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        viewerName.text = entry.name
+        viewerMeta.text = "${entry.group}:${entry.port}"
+        viewerStats.text = ""
         textureView.visibility = View.VISIBLE
+        homeRoot.visibility = View.GONE
+        viewerRoot.visibility = View.VISIBLE
         Thread { receiveLoop(entry.name) }.apply { isDaemon = true }.start()
     }
 
@@ -288,7 +672,9 @@ class MainActivity : Activity() {
         // runOnUiThread is safe from any thread (and runs inline
         // when already on the UI thread).
         runOnUiThread {
-            textureView.visibility = View.GONE
+            if (::textureView.isInitialized) textureView.visibility = View.GONE
+            if (::viewerRoot.isInitialized) viewerRoot.visibility = View.GONE
+            if (::homeRoot.isInitialized) homeRoot.visibility = View.VISIBLE
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         synchronized(decoderLock) {
@@ -301,9 +687,6 @@ class MainActivity : Activity() {
             surface = null
         }
     }
-
-    // (diagnostic removed - see git history; combos A/B/D decoded
-    // non-black in byte-buffer mode on this MTK device)
 
     private fun ensureDecoder(au: ByteArray): MediaCodec? {
         synchronized(decoderLock) {
@@ -338,9 +721,10 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     val w = resources.displayMetrics.widthPixels
                     val h = (w.toFloat() * info.height / info.width).toInt().coerceAtLeast(1)
-                    textureView.layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, h
+                    textureView.layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, h, Gravity.CENTER
                     )
+                    viewerMeta.text = "${info.width}x${info.height}"
                 }
                 return codec
             } catch (e: Exception) {
@@ -433,7 +817,7 @@ class MainActivity : Activity() {
                 2 -> {
                     audioCount++
                     if (audioCount == 1) {
-                        runOnUiThread { statusView.text = "viewing $name (audio not decoded yet in MVP)" }
+                        runOnUiThread { viewerStats.text = "audio not decoded yet" }
                     }
                 }
             }
@@ -441,12 +825,24 @@ class MainActivity : Activity() {
             if (nowNs - lastStatNs > 5_000_000_000L) {
                 lastStatNs = nowNs
                 Log.i(TAG, "RXSTAT au=$rxAu queued=$queued dropInput=$dropInput tooLarge=$tooLarge out=$outCount audio=$audioCount")
+                runOnUiThread {
+                    viewerStats.text = "$outCount frames · $audioCount audio"
+                }
             }
         }
         Log.i(TAG, "receive loop ended ($audioCount audio frames seen)")
     }
 
-    // ---------- publishing (MediaProjection → MediaCodec encoder → core) ----------
+    // ===================================================================
+    // Publishing (MediaProjection → MediaCodec encoder → core)
+    // ===================================================================
+
+    private fun publishFormat(preset: String): PublishFormat = when (preset) {
+        "1080p60" -> PublishFormat(1920, 60, 8_000_000)
+        "1080p30" -> PublishFormat(1920, 30, 6_000_000)
+        "720p60" -> PublishFormat(1280, 60, 4_000_000)
+        else -> PublishFormat(1280, 30, 2_500_000)
+    }
 
     private fun startPublish() {
         // The mediaProjection foreground service must be running
@@ -473,11 +869,11 @@ class MainActivity : Activity() {
 
     private fun startPublishWith(proj: MediaProjection) {
         try {
+            val fmt = publishFormat(publishPreset)
             val metrics = resources.displayMetrics
             var w = metrics.widthPixels
             var h = metrics.heightPixels
-            val maxDim = 1280
-            val scale = minOf(1f, maxDim.toFloat() / maxOf(w, h))
+            val scale = min(1f, fmt.maxDim.toFloat() / maxOf(w, h))
             if (scale < 1f) {
                 w = (w * scale).toInt() and -2
                 h = (h * scale).toInt() and -2
@@ -485,8 +881,8 @@ class MainActivity : Activity() {
             val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_BIT_RATE, fmt.bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fmt.fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -519,8 +915,8 @@ class MainActivity : Activity() {
             this.virtualDisplay = vd
             this.encoder = encoder
             publishing = true
-            shareButton.text = "Stop sharing"
-            statusView.text = "publishing ${w}x$h to $dest"
+            updateYouCard()
+            statusView.text = "publishing ${w}x$h @ ${fmt.fps} fps to $dest"
 
             val thread = Thread { publishLoop(encoder) }
             thread.isDaemon = true
@@ -570,13 +966,11 @@ class MainActivity : Activity() {
                         // late-joining receivers could never decode).
                         val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                         if ((!fedFirst || isKey) && csdSps != null && !frame.windowsCheckSps()) {
-                            run {
-                                val merged = ArrayList<Byte>(frame.size + (csdSps?.size ?: 0) + (csdPps?.size ?: 0))
-                                csdSps?.let { merged.addAll(it.toList()) }
-                                csdPps?.let { merged.addAll(it.toList()) }
-                                merged.addAll(frame.toList())
-                                frame = merged.toByteArray()
-                            }
+                            val merged = ArrayList<Byte>(frame.size + (csdSps?.size ?: 0) + (csdPps?.size ?: 0))
+                            csdSps?.let { merged.addAll(it.toList()) }
+                            csdPps?.let { merged.addAll(it.toList()) }
+                            merged.addAll(frame.toList())
+                            frame = merged.toByteArray()
                         }
                         fedFirst = true
                         core.feedAu(frame, info.presentationTimeUs / 1000)
@@ -619,10 +1013,7 @@ class MainActivity : Activity() {
     private fun stopPublish() {
         stopPublishInternal()
         core.stopAdvertise()
-        shareButton.text = "Share my screen"
         statusView.text = "sharing stopped"
+        updateYouCard()
     }
-
-    // TextureView lifecycle is handled by the
-    // SurfaceTextureListener set in onCreate.
 }
