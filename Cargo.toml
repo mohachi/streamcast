@@ -1,3 +1,6 @@
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [package]
 name = "streamcast"
 version = "0.1.0"
@@ -26,6 +29,7 @@ ashpd = { version = "*", features = ["tokio", "screencast"], optional = true }
 pipewire = { version = "*", optional = true }
 webrtc = { version = "*", optional = true }
 x264-sys = { version = "*", optional = true }
+jni = { version = "0.21", optional = true }
 async-trait = { version = "0.1", optional = true }
 rtc = { version = "=0.21.4", optional = true }
 
@@ -35,12 +39,14 @@ socket2 = { version = "0.6.7", optional = true }
 mdns-sd = { version = "0.23.1", optional = true }
 
 [features]
-default = ["gui", "capture-xcap", "capture-wayland", "webrtc", "multicast"]
+default = ["gui", "capture-xcap", "capture-wayland", "webrtc", "x264", "multicast"]
 gui = ["dep:iced"]
 capture-xcap = ["dep:scrap"]
 capture-wayland = ["dep:ashpd", "dep:pipewire"]
-webrtc = ["dep:webrtc", "dep:rtc", "dep:x264-sys", "dep:async-trait"]
+webrtc = ["dep:webrtc", "dep:rtc", "dep:async-trait"]
+x264 = ["dep:x264-sys"]
 multicast = ["dep:socket2", "dep:mdns-sd"]
+android = ["dep:jni", "webrtc", "multicast"]
 
 [dev-dependencies]
 tokio-tungstenite = "0.26"

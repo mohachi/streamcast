@@ -29,3 +29,7 @@ pub mod discovery;
 pub mod multicast;
 #[cfg(all(feature = "multicast", feature = "webrtc"))]
 pub mod receiver;
+#[cfg(all(feature = "multicast", feature = "webrtc"))]
+pub mod core_api;
+#[cfg(feature = "android")]
+pub mod android_jni;

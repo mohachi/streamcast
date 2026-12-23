@@ -5,11 +5,17 @@
 //! every IDR) ready for the RTP H.264 payloader. The encoder is owned
 //! by the pipeline thread; recreate it when dimensions change.
 //!
-//! Requires feature `webrtc` (pulls in `x264-sys`, linked against the
-//! system libx264).
+//! Requires feature `webrtc`; the libx264 software encoder
+//! additionally requires feature `x264` (linked against the
+//! system libx264). Builds without `x264` (e.g. Android, where
+//! the platform encoder feeds access units in externally) keep
+//! the VAAPI encoder and report software encode as unavailable.
 
+#[cfg(feature = "x264")]
 use std::ffi::CString;
+#[cfg(feature = "x264")]
 use std::os::raw::c_int;
+#[cfg(feature = "x264")]
 use x264_sys as x;
 
 fn clamp(v: i32, lo: i32, hi: i32) -> u8 {
@@ -63,6 +69,7 @@ pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32, y: &mut [u8], u: &mut 
     }
 }
 
+#[cfg(feature = "x264")]
 pub struct H264Encoder {
     enc: *mut x::x264_t,
     pub width: u32,
@@ -73,6 +80,7 @@ pub struct H264Encoder {
     pts: i64,
 }
 
+#[cfg(feature = "x264")]
 impl H264Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
@@ -184,6 +192,7 @@ impl H264Encoder {
     }
 }
 
+#[cfg(feature = "x264")]
 impl Drop for H264Encoder {
     fn drop(&mut self) {
         if !self.enc.is_null() {
@@ -560,6 +569,7 @@ pub fn detect_render_device() -> Option<String> {
 
 /// Selected H.264 encoder (software libx264 or hardware VAAPI).
 pub enum VideoEncoder {
+    #[cfg(feature = "x264")]
     Software(H264Encoder),
     Vaapi(VaapiEncoder),
 }
@@ -567,6 +577,7 @@ pub enum VideoEncoder {
 impl VideoEncoder {
     pub fn backend_label(&self) -> &'static str {
         match self {
+            #[cfg(feature = "x264")]
             Self::Software(_) => "libx264",
             Self::Vaapi(_) => "h264_vaapi",
         }
@@ -574,12 +585,14 @@ impl VideoEncoder {
     /// Encoded output width (what viewers see).
     pub fn width(&self) -> u32 {
         match self {
+            #[cfg(feature = "x264")]
             Self::Software(e) => e.width,
             Self::Vaapi(e) => e.out_w,
         }
     }
     pub fn height(&self) -> u32 {
         match self {
+            #[cfg(feature = "x264")]
             Self::Software(e) => e.height,
             Self::Vaapi(e) => e.out_h,
         }
@@ -587,12 +600,14 @@ impl VideoEncoder {
     /// Input width this encoder expects to be fed.
     pub fn in_width(&self) -> u32 {
         match self {
+            #[cfg(feature = "x264")]
             Self::Software(e) => e.width,
             Self::Vaapi(e) => e.in_w,
         }
     }
     pub fn in_height(&self) -> u32 {
         match self {
+            #[cfg(feature = "x264")]
             Self::Software(e) => e.height,
             Self::Vaapi(e) => e.in_h,
         }
@@ -609,6 +624,7 @@ impl VideoEncoder {
         ts: Instant,
     ) -> Result<Vec<(Instant, Vec<u8>)>, String> {
         match self {
+            #[cfg(feature = "x264")]
             Self::Software(e) => {
                 let au = e.encode_frame(rgba, force_idr)?;
                 if au.is_empty() {
@@ -636,10 +652,23 @@ pub fn make_video_encoder(
     bitrate_kbps: u32,
     probe: bool,
 ) -> (Option<VideoEncoder>, Option<String>) {
-    let software = |note: Option<String>| {
-        match H264Encoder::new(out_w, out_h, fps, bitrate_kbps) {
-            Ok(e) => (Some(VideoEncoder::Software(e)), note),
-            Err(e2) => (None, Some(format!("{e2} (software fallback also failed)"))),
+    let software = |note: Option<String>| -> (Option<VideoEncoder>, Option<String>) {
+        #[cfg(feature = "x264")]
+        {
+            match H264Encoder::new(out_w, out_h, fps, bitrate_kbps) {
+                Ok(e) => (Some(VideoEncoder::Software(e)), note),
+                Err(e2) => {
+                    (None, Some(format!("{e2} (software fallback also failed)")))
+                }
+            }
+        }
+        #[cfg(not(feature = "x264"))]
+        {
+            let _ = note;
+            (
+                None,
+                Some("libx264 software encode not compiled in this build".to_string()),
+            )
         }
     };
     match kind {
@@ -705,6 +734,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "x264")]
     fn encoder_produces_annexb_access_unit() {
         let (w, h) = (64u32, 48u32);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -787,6 +817,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "x264")]
     fn make_video_encoder_software_and_fallback() {
         let (enc, note) = make_video_encoder(EncoderKind::Software, 64, 48, 64, 48, 30, 1000, true);
         assert!(enc.is_some() && note.is_none());
@@ -823,6 +854,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "x264")]
     fn encoder_rejects_odd_dims() {
         assert!(H264Encoder::new(63, 48, 30, 1000).is_err());
         assert!(H264Encoder::new(64, 47, 30, 1000).is_err());

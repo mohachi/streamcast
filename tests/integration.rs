@@ -384,7 +384,7 @@ async fn per_viewer_mjpeg_quality_changes_frame_size() {
 /// Phase 2 WebRTC audio+video loopback: synthetic tone audio +
 /// synthetic video, client offers both transceivers, both RTP kinds
 /// must arrive and the answer must carry m=audio and m=video.
-#[cfg(feature = "webrtc")]
+#[cfg(all(feature = "webrtc", feature = "x264"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn webrtc_viewer_receives_audio_and_video() {
     use std::sync::atomic::{AtomicU64, Ordering};

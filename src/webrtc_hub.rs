@@ -381,6 +381,10 @@ impl WebrtcHub {
         self.audio_enabled
     }
 
+    pub fn stats(&self) -> &Arc<Stats> {
+        &self.stats
+    }
+
     /// Whether the multicast tap is running (publisher should
     /// encode even with zero WebRTC viewers).
     #[cfg(feature = "multicast")]

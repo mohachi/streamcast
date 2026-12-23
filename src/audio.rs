@@ -29,15 +29,23 @@ pub const BLOCK_SAMPLES: usize = FRAME_SAMPLES * CHANNELS;
 pub const BLOCK_BYTES: usize = BLOCK_SAMPLES * 2;
 pub const FRAME_MS: u64 = 20;
 
+#[cfg(not(target_os = "android"))]
 const OPUS_APPLICATION_VOIP: i32 = 2048;
 
 // --- libopus FFI (minimal: just what this module uses) ---
+// Android builds do not link libopus: the platform encoder
+// (MediaCodec) feeds Opus packets into the core directly, and
+// decoding happens in the Kotlin shell. The stubs below keep
+// this module's API compiling there.
 
+#[cfg(not(target_os = "android"))]
 #[allow(non_camel_case_types)]
 enum OpusEncoderRaw {}
+#[cfg(not(target_os = "android"))]
 #[allow(non_camel_case_types)]
 enum OpusDecoderRaw {}
 
+#[cfg(not(target_os = "android"))]
 #[link(name = "opus")]
 unsafe extern "C" {
     fn opus_encoder_create(
@@ -68,10 +76,12 @@ unsafe extern "C" {
 
 /// Encode one 20 ms stereo PCM block (exactly `BLOCK_SAMPLES` i16)
 /// into one Opus packet. Owned by the audio thread; not Sync.
+#[cfg(not(target_os = "android"))]
 pub struct OpusEncoder {
     enc: *mut OpusEncoderRaw,
 }
 
+#[cfg(not(target_os = "android"))]
 impl OpusEncoder {
     pub fn new() -> Result<Self, String> {
         let mut err: i32 = 0;
@@ -117,6 +127,7 @@ impl OpusEncoder {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for OpusEncoder {
     fn drop(&mut self) {
         if !self.enc.is_null() {
@@ -127,10 +138,12 @@ impl Drop for OpusEncoder {
 }
 
 /// Minimal decoder, used by tests to verify encode round-trips.
+#[cfg(not(target_os = "android"))]
 pub struct OpusDecoder {
     dec: *mut OpusDecoderRaw,
 }
 
+#[cfg(not(target_os = "android"))]
 impl OpusDecoder {
     pub fn new() -> Result<Self, String> {
         let mut err: i32 = 0;
@@ -162,12 +175,46 @@ impl OpusDecoder {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for OpusDecoder {
     fn drop(&mut self) {
         if !self.dec.is_null() {
             unsafe { opus_decoder_destroy(self.dec) };
             self.dec = std::ptr::null_mut();
         }
+    }
+}
+
+/// Android stubs: no libopus in Android builds (see module note).
+#[cfg(target_os = "android")]
+pub struct OpusEncoder {
+    _priv: (),
+}
+
+#[cfg(target_os = "android")]
+impl OpusEncoder {
+    pub fn new() -> Result<Self, String> {
+        Err("libopus is not linked in Android builds; the platform encoder feeds Opus packets directly".into())
+    }
+
+    pub fn encode(&mut self, _pcm: &[i16]) -> Result<Vec<u8>, String> {
+        Err("libopus unavailable on Android".into())
+    }
+}
+
+#[cfg(target_os = "android")]
+pub struct OpusDecoder {
+    _priv: (),
+}
+
+#[cfg(target_os = "android")]
+impl OpusDecoder {
+    pub fn new() -> Result<Self, String> {
+        Err("libopus is not linked in Android builds; the platform decoder handles Opus".into())
+    }
+
+    pub fn decode(&mut self, _packet: &[u8]) -> Result<Vec<i16>, String> {
+        Err("libopus unavailable on Android".into())
     }
 }
 
