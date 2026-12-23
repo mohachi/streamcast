@@ -1,14 +1,15 @@
-//! egui desktop shell (Phase 3C): share this screen and watch a
-//! grid of LAN streams (own preview + discovered publishers).
+//! egui desktop shell (Phase 3C): share this screen and watch LAN
+//! streams in a chat-app-style layout — a nearby-streams list in the
+//! sidebar and a single viewer in the main area.
 //!
 //! Publishing reuses the pipeline wiring from the old Iced host
 //! (`spawn_pipeline` + Axum viewer server on a tokio runtime owned
 //! by the app). Remote viewing goes through `StreamcastCore`:
-//! mDNS discovery lists publishers; each watched tile gets a
+//! mDNS discovery lists publishers; the watched stream gets a
 //! multicast receiver session plus a decode worker thread pair
 //! (ffmpeg subprocess: Annex-B in on stdin, fixed-size
 //! 640x360 rgb24 frames out on stdout — separate writer/reader
-//! threads so a full pipe can never deadlock the tile).
+//! threads so a full pipe can never deadlock the viewer).
 
 use streamcast::config::{AudioMode, EncoderKind, Preset, Settings, SourceKind, PRESETS, SETTINGS_PATH};
 use streamcast::core_api::StreamcastCore;
@@ -25,12 +26,39 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Normalized tile frame size (ffmpeg scale+pad target).
+/// Normalized viewer frame size (ffmpeg scale+pad target).
 const TILE_W: usize = 640;
 const TILE_H: usize = 360;
 const FRAME_BYTES: usize = TILE_W * TILE_H * 3;
 const FFMPEG_VF: &str =
     "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2";
+
+// ---------------------------------------------------------------------------
+// Design tokens (mirror ui-mockups: dark, one accent, red LIVE)
+// ---------------------------------------------------------------------------
+
+const BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x11, 0x16);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1C, 0x23);
+const RAISED: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x24, 0x2D);
+const RAISED_HOVER: egui::Color32 = egui::Color32::from_rgb(0x26, 0x2F, 0x3B);
+const RAISED_ACTIVE: egui::Color32 = egui::Color32::from_rgb(0x2D, 0x38, 0x46);
+const LINE: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x31, 0x3C);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(0xE8, 0xED, 0xF4);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8B, 0x95, 0xA5);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x3D, 0x7B, 0xFD);
+const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x2C, 0x4D);
+const LIVE: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x4D, 0x57);
+const LIVE_SOFT: egui::Color32 = egui::Color32::from_rgb(0x3A, 0x1B, 0x20);
+const WHITE: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xFF, 0xFF);
+const VIDEO_BG: egui::Color32 = egui::Color32::from_rgb(0x08, 0x0A, 0x0E);
+const AVATAR_COLORS: [egui::Color32; 6] = [
+    egui::Color32::from_rgb(0x4C, 0x6F, 0xFF),
+    egui::Color32::from_rgb(0xA6, 0x6B, 0xFF),
+    egui::Color32::from_rgb(0x14, 0xB8, 0xA6),
+    egui::Color32::from_rgb(0xF5, 0x9E, 0x0B),
+    egui::Color32::from_rgb(0xE8, 0x5D, 0x8A),
+    egui::Color32::from_rgb(0x3D, 0xBF, 0xFF),
+];
 
 /// One-line-per-statistic rendering (pure; unit-tested).
 pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
@@ -64,7 +92,7 @@ pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Per-tile decode worker (ffmpeg subprocess, 2 threads: writer + reader)
+// Per-stream decode worker (ffmpeg subprocess, 2 threads: writer + reader)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -130,7 +158,7 @@ impl TileWorker {
             let counters = Arc::clone(&counters);
             let id = id.to_string();
             std::thread::Builder::new()
-                .name(format!("tile-writer-{id}"))
+                .name(format!("view-writer-{id}"))
                 .spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
                         match core.poll_unit_for(&id) {
@@ -152,7 +180,7 @@ impl TileWorker {
         let reader = {
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
-                .name(format!("tile-reader-{id}"))
+                .name(format!("view-reader-{id}"))
                 .spawn(move || {
                     let mut buf = vec![0u8; FRAME_BYTES];
                     while !stop.load(Ordering::Relaxed) {
@@ -209,7 +237,7 @@ struct Tile {
     last_fps_at: Instant,
     /// Last time a decoded frame landed in `texture` (silence
     /// detection: a publisher that dies without a goodbye leaves
-    /// the tile frozen on its last frame until discovery expiry).
+    /// the viewer frozen on its last frame until discovery expiry).
     last_frame_at: Option<Instant>,
     error: Option<String>,
 }
@@ -240,6 +268,202 @@ impl Tile {
 }
 
 // ---------------------------------------------------------------------------
+// Small styled widgets (chat-app vocabulary on top of the egui defaults)
+// ---------------------------------------------------------------------------
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = PANEL;
+    v.faint_bg_color = RAISED;
+    v.extreme_bg_color = VIDEO_BG;
+    v.override_text_color = Some(TEXT);
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, WHITE);
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
+    v.widgets.noninteractive.bg_fill = PANEL;
+    v.widgets.noninteractive.weak_bg_fill = PANEL;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, MUTED);
+    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.inactive.bg_fill = RAISED;
+    v.widgets.inactive.weak_bg_fill = RAISED;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    v.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.hovered.bg_fill = RAISED_HOVER;
+    v.widgets.hovered.weak_bg_fill = RAISED_HOVER;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.active.bg_fill = RAISED_ACTIVE;
+    v.widgets.active.weak_bg_fill = RAISED_ACTIVE;
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, WHITE);
+    v.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    v.widgets.open.bg_fill = RAISED;
+    v.widgets.open.weak_bg_fill = RAISED;
+    v.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, LINE);
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    v.widgets.open.corner_radius = egui::CornerRadius::same(8);
+    style.visuals = v;
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.interact_size.y = 26.0;
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(18.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(13.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+    );
+    ctx.set_style(style);
+}
+
+fn avatar_color(id: &str) -> egui::Color32 {
+    let h = id
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    AVATAR_COLORS[(h as usize) % AVATAR_COLORS.len()]
+}
+
+fn initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn avatar(ui: &mut egui::Ui, letter: &str, color: egui::Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let radius = egui::CornerRadius::same((size * 0.28) as u8);
+    ui.painter().rect_filled(rect, radius, color);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::proportional(size * 0.42),
+        WHITE,
+    );
+}
+
+fn live_text(ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("● LIVE").color(LIVE).strong().small());
+}
+
+fn chip(ui: &mut egui::Ui, text: &str, fg: egui::Color32, bg: egui::Color32) {
+    egui::Frame::NONE
+        .fill(bg)
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(fg).small().strong());
+        });
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(text).color(MUTED).small());
+}
+
+fn field_row(ui: &mut egui::Ui, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(key).color(MUTED).small());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(value).small());
+        });
+    });
+}
+
+/// Full-width filled action button (the app's primary/danger pills).
+fn action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: egui::Color32,
+    fg: egui::Color32,
+    width: f32,
+) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(fg).strong())
+            .fill(fill)
+            .corner_radius(egui::CornerRadius::same(9))
+            .min_size(egui::vec2(width, 34.0)),
+    )
+}
+
+fn combo(ui: &mut egui::Ui, salt: &str, selected: &str) -> egui::ComboBox {
+    egui::ComboBox::from_id_salt(salt)
+        .width(ui.available_width())
+        .selected_text(selected.to_string())
+}
+
+/// One nearby-stream row. Returns true when the row was clicked.
+fn stream_row(ui: &mut egui::Ui, tile: &Tile, selected: bool) -> bool {
+    let watching = tile.worker.is_some();
+    let fill = if selected { RAISED } else { egui::Color32::TRANSPARENT };
+    let stroke = if selected {
+        egui::Stroke::new(1.0_f32, LINE)
+    } else {
+        egui::Stroke::NONE
+    };
+    let resp = egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                avatar(ui, &initial(&tile.name), avatar_color(&tile.id), 34.0);
+                let right_w = if watching { 62.0 } else { 18.0 };
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - right_w).max(40.0));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&tile.name).strong().size(13.0))
+                            .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}:{}", tile.group, tile.port))
+                                .color(MUTED)
+                                .small(),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if watching {
+                            live_text(ui);
+                        } else if tile.is_self {
+                            chip(ui, "You", ACCENT, ACCENT_SOFT);
+                        } else {
+                            ui.label(egui::RichText::new("›").color(MUTED).size(16.0));
+                        }
+                    },
+                );
+            });
+        })
+        .response;
+    resp.interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+// ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
@@ -262,8 +486,8 @@ pub struct App {
     server_rx: Option<mpsc::Receiver<Result<String, String>>>,
     stats: Option<Arc<Stats>>,
     /// Our publishing hub (kept for its multicast config, used to
-    /// synthesize the "You" self-preview tile — same-process mDNS
-    /// browse does not deliver our own advertisement).
+    /// synthesize the "You" entry — same-process mDNS browse does
+    /// not deliver our own advertisement).
     #[cfg(all(feature = "webrtc", feature = "multicast"))]
     pub_hub: Option<Arc<streamcast::webrtc_hub::WebrtcHub>>,
     join_url: String,
@@ -272,6 +496,12 @@ pub struct App {
     // LAN viewing state.
     core: Arc<StreamcastCore>,
     tiles: Vec<Tile>,
+    /// The one stream open in the viewer (chat-style: a single
+    /// conversation at a time).
+    selected: Option<String>,
+    /// Shown in the viewer placeholder after the watched stream
+    /// disappears (discovery removal or stopped by the user).
+    ended: Option<String>,
     own_name: String,
     lan_ip: String,
 }
@@ -304,6 +534,8 @@ impl App {
             join_url: String::new(),
             note: None,
             error: None,
+            selected: None,
+            ended: None,
             core,
             tiles: Vec::new(),
             own_name,
@@ -450,10 +682,18 @@ impl App {
                 }
             }
             self.tiles.retain(|t| !removed.iter().any(|id| id == &t.id));
+            // The open viewer lost its stream: back to the empty
+            // state with a short "stream ended" note.
+            if let Some(sel) = &self.selected {
+                if removed.iter().any(|id| id == sel) {
+                    self.selected = None;
+                    self.ended = Some("Stream ended".to_string());
+                }
+            }
         }
     }
 
-    /// Keep a "You" tile for our own publication in sync with the
+    /// Keep a "You" entry for our own publication in sync with the
     /// hub's multicast config (synthesized, since same-process
     /// mDNS browse does not deliver our own advertisement), and
     /// drop it when publishing stops.
@@ -496,19 +736,36 @@ impl App {
                     if let Some(pos) = self.tiles.iter().position(|t| t.id == self_id) {
                         self.tiles[pos].stop_worker();
                         self.tiles.remove(pos);
+                        if self.selected.as_deref() == Some(self_id.as_str()) {
+                            self.selected = None;
+                            self.ended = Some("Your stream stopped".to_string());
+                        }
                     }
                 }
             }
         }
     }
 
-    fn toggle_watch(&mut self, idx: usize) {
-        if self.tiles[idx].worker.is_some() {
-            self.tiles[idx].stop_worker();
-            self.tiles[idx].texture = None;
-            self.tiles[idx].fps = 0.0;
-            return;
+    /// Open a stream in the viewer (stopping whatever was watched
+    /// before) and start decoding it.
+    fn select_and_watch(&mut self, idx: usize) {
+        let id = self.tiles[idx].id.clone();
+        if self.selected.as_deref() != Some(id.as_str()) {
+            for (i, t) in self.tiles.iter_mut().enumerate() {
+                if i != idx {
+                    t.stop_worker();
+                    t.texture = None;
+                }
+            }
+            self.selected = Some(id);
+            self.ended = None;
         }
+        if self.tiles[idx].worker.is_none() {
+            self.watch(idx);
+        }
+    }
+
+    fn watch(&mut self, idx: usize) {
         let (id, group, port) = {
             let t = &self.tiles[idx];
             (t.id.clone(), t.group, t.port)
@@ -525,6 +782,19 @@ impl App {
                 self.tiles[idx].error = Some(e);
             }
         }
+    }
+
+    fn stop_watching(&mut self) {
+        if let Some(idx) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.tiles.iter().position(|t| &t.id == id))
+        {
+            self.tiles[idx].stop_worker();
+            self.tiles[idx].texture = None;
+            self.tiles[idx].fps = 0.0;
+        }
+        self.ended = Some("Stopped watching".to_string());
     }
 
     fn drain_tile_frames(&mut self, ctx: &egui::Context) {
@@ -544,7 +814,7 @@ impl App {
                     Some(tex) => tex.set(image, egui::TextureOptions::default()),
                     None => {
                         tile.texture = Some(ctx.load_texture(
-                            format!("tile-{}", tile.id),
+                            format!("viewer-{}", tile.id),
                             image,
                             egui::TextureOptions::default(),
                         ));
@@ -575,6 +845,345 @@ impl App {
             }
         }
     }
+
+    // ---------- UI sections ----------
+
+    fn brand_bar(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            egui::Frame::NONE
+                .fill(ACCENT)
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(7, 3))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("◉").color(WHITE).strong());
+                });
+            ui.label(egui::RichText::new("streamcast").strong().size(16.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.running {
+                    chip(ui, "● LIVE", WHITE, LIVE);
+                } else {
+                    ui.label(egui::RichText::new("idle").color(MUTED).small());
+                }
+                ui.label(egui::RichText::new(&self.lan_ip).color(MUTED).small());
+            });
+        });
+    }
+
+    fn share_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Frame::NONE
+            .fill(RAISED)
+            .stroke(egui::Stroke::new(1.0_f32, LINE))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Share your screen").strong().size(14.0));
+                    if self.running {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            live_text(ui);
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                if self.running {
+                    field_row(ui, "Preset", &self.preset);
+                    field_row(ui, "Source", self.source.label());
+                    field_row(ui, "Audio", self.audio.label());
+                    field_row(ui, "Encoder", self.encoder.label());
+                    field_row(
+                        ui,
+                        "Cursor",
+                        if self.show_cursor { "shown" } else { "hidden" },
+                    );
+                    ui.add_space(4.0);
+                    if !self.join_url.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.join_url).monospace().small().color(MUTED),
+                                )
+                                .truncate(),
+                            );
+                            if ui.small_button("Copy").clicked() {
+                                ctx.copy_text(self.join_url.clone());
+                            }
+                        });
+                    }
+                    if let Some(snap) = self.stats.as_ref().map(|s| s.snapshot()) {
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("Stream stats").small(),
+                        )
+                        .show(ui, |ui| {
+                            for line in stats_summary(&snap) {
+                                ui.label(egui::RichText::new(line).small().color(MUTED));
+                            }
+                        });
+                    } else {
+                        ui.label(egui::RichText::new("Starting pipeline…").small().color(MUTED));
+                    }
+                    ui.add_space(4.0);
+                    if action_button(ui, "■  Stop sharing", LIVE_SOFT, LIVE, width).clicked() {
+                        self.stop_streaming();
+                    }
+                } else {
+                    field_label(ui, "Preset");
+                    combo(ui, "preset", &self.preset).show_ui(ui, |ui| {
+                        for p in PRESETS.iter() {
+                            ui.selectable_value(&mut self.preset, p.name.to_string(), p.name);
+                        }
+                    });
+                    field_label(ui, "Source");
+                    combo(ui, "source", self.source.label()).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.source, SourceKind::Synthetic, "synthetic (test pattern)");
+                        ui.selectable_value(&mut self.source, SourceKind::Screen, "screen (real display)");
+                    });
+                    field_label(ui, "Audio");
+                    combo(ui, "audio", self.audio.label()).show_ui(ui, |ui| {
+                        for label in AudioMode::all_labels() {
+                            if let Ok(mode) = AudioMode::parse(label) {
+                                ui.selectable_value(&mut self.audio, mode, label);
+                            }
+                        }
+                    });
+                    field_label(ui, "Encoder");
+                    combo(ui, "encoder", self.encoder.label()).show_ui(ui, |ui| {
+                        for label in EncoderKind::all_labels() {
+                            if let Ok(kind) = EncoderKind::parse(label) {
+                                ui.selectable_value(&mut self.encoder, kind, label);
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.checkbox(&mut self.show_cursor, egui::RichText::new("Show mouse cursor").small());
+                    ui.add_space(4.0);
+                    if action_button(ui, "▶  Go live", ACCENT, WHITE, width).clicked() {
+                        self.start_streaming();
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Viewers can watch in a browser at the URL shown while live.",
+                        )
+                        .color(MUTED)
+                        .small(),
+                    );
+                }
+                if let Some(note) = &self.note {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(note.clone()).color(egui::Color32::from_rgb(255, 200, 90)).small());
+                }
+                if let Some(err) = &self.error {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(err.clone()).color(LIVE).small());
+                }
+            });
+    }
+
+    fn stream_list(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("NEARBY STREAMS").color(MUTED).small().strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                chip(ui, &self.tiles.len().to_string(), MUTED, RAISED);
+            });
+        });
+        ui.add_space(2.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.tiles.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("No streams found yet."));
+                    ui.label(
+                        egui::RichText::new(
+                            "Start sharing above, or open streamcast on another device on this network.",
+                        )
+                        .color(MUTED)
+                        .small(),
+                    );
+                    return;
+                }
+                let mut clicked: Option<usize> = None;
+                for idx in 0..self.tiles.len() {
+                    let selected = self.selected.as_deref() == Some(self.tiles[idx].id.as_str());
+                    if stream_row(ui, &self.tiles[idx], selected) {
+                        clicked = Some(idx);
+                    }
+                    ui.add_space(2.0);
+                }
+                if let Some(idx) = clicked {
+                    self.select_and_watch(idx);
+                }
+            });
+    }
+
+    fn viewer(&mut self, ui: &mut egui::Ui) {
+        let Some(idx) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.tiles.iter().position(|t| &t.id == id))
+        else {
+            self.placeholder(ui);
+            return;
+        };
+        let (name, id, group, port, is_self, watching, tex_id, fps, err, au, opus) = {
+            let t = &self.tiles[idx];
+            let (au, opus) = t
+                .worker
+                .as_ref()
+                .map(|w| {
+                    (
+                        w.counters.au.load(Ordering::Relaxed),
+                        w.counters.opus.load(Ordering::Relaxed),
+                    )
+                })
+                .unwrap_or((0, 0));
+            (
+                t.name.clone(),
+                t.id.clone(),
+                t.group,
+                t.port,
+                t.is_self,
+                t.worker.is_some(),
+                t.texture.as_ref().map(|x| x.id()),
+                t.fps,
+                t.error.clone(),
+                au,
+                opus,
+            )
+        };
+
+        let mut stop = false;
+        let mut restart = false;
+        ui.horizontal(|ui| {
+            avatar(ui, &initial(&name), avatar_color(&id), 28.0);
+            ui.label(egui::RichText::new(&name).strong().size(15.0));
+            if is_self {
+                chip(ui, "You", ACCENT, ACCENT_SOFT);
+            }
+            if watching {
+                live_text(ui);
+            }
+            ui.label(
+                egui::RichText::new(format!("{group}:{port}"))
+                    .color(MUTED)
+                    .small(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if watching {
+                    if ui.small_button("■  Stop").clicked() {
+                        stop = true;
+                    }
+                } else if ui.small_button("▶  Watch").clicked() {
+                    restart = true;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        let strip_h = 46.0;
+        let video_h = (ui.available_height() - strip_h - 8.0).max(120.0);
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), video_h),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, egui::CornerRadius::same(12), VIDEO_BG);
+        match tex_id {
+            Some(tex) => {
+                let size = fit_16_9(rect.size());
+                let img = egui::Rect::from_center_size(rect.center(), size);
+                painter.image(
+                    tex,
+                    img,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    WHITE,
+                );
+            }
+            None if watching => {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Waiting for video… (joins at the next keyframe)",
+                    egui::FontId::proportional(14.0),
+                    MUTED,
+                );
+            }
+            None => {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Not watching",
+                    egui::FontId::proportional(14.0),
+                    MUTED,
+                );
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if watching {
+                if action_button(ui, "■  Stop watching", LIVE_SOFT, LIVE, 150.0).clicked() {
+                    stop = true;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{fps:.0} fps · {au} frames · {opus} audio"
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+            } else {
+                if action_button(ui, "▶  Watch", ACCENT, WHITE, 110.0).clicked() {
+                    restart = true;
+                }
+                if let Some(err) = &err {
+                    ui.label(egui::RichText::new(err.clone()).color(LIVE).small());
+                }
+            }
+        });
+        if stop {
+            self.stop_watching();
+        }
+        if restart {
+            self.watch(idx);
+        }
+    }
+
+    fn placeholder(&self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.text(
+            rect.center() + egui::vec2(0.0, -34.0),
+            egui::Align2::CENTER_CENTER,
+            "▶",
+            egui::FontId::proportional(42.0),
+            MUTED,
+        );
+        let (title, color) = match &self.ended {
+            Some(msg) => (msg.as_str(), LIVE),
+            None => ("Select a stream to watch", TEXT),
+        };
+        painter.text(
+            rect.center() + egui::vec2(0.0, 10.0),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(16.0),
+            color,
+        );
+        painter.text(
+            rect.center() + egui::vec2(0.0, 34.0),
+            egui::Align2::CENTER_CENTER,
+            "Nearby streamcast devices appear in the sidebar automatically.",
+            egui::FontId::proportional(12.0),
+            MUTED,
+        );
+    }
+}
+
+/// Fit a 16:9 rectangle inside `avail` (letterboxed).
+fn fit_16_9(avail: egui::Vec2) -> egui::Vec2 {
+    let w = avail.x.min(avail.y * 16.0 / 9.0);
+    egui::vec2(w, w * 9.0 / 16.0)
 }
 
 impl Drop for App {
@@ -607,232 +1216,39 @@ impl eframe::App for App {
         let active = self.running || self.tiles.iter().any(|t| t.worker.is_some());
         ctx.request_repaint_after(Duration::from_millis(if active { 16 } else { 500 }));
 
-        let snapshot = self.stats.as_ref().map(|s| s.snapshot());
-
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("streamcast");
-                if self.running {
-                    ui.label(
-                        egui::RichText::new("● LIVE — sharing your screen")
-                            .color(egui::Color32::from_rgb(80, 220, 120))
-                            .strong(),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new("● idle")
-                            .color(egui::Color32::GRAY),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("{} · {}", self.own_name, self.lan_ip));
-                });
-            });
-        });
-
-        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "Tip: Watch shows a stream here at low latency over your LAN — no install or cloud involved. \
-                     Your own stream appears as “You” while you are sharing. Audio playback follows in a later build.",
-                )
-                .color(egui::Color32::GRAY)
-                .small(),
-            );
-        });
-
-        egui::SidePanel::left("control")
-            .default_width(270.0)
+        egui::TopBottomPanel::top("brand")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
             .show(ctx, |ui| {
-                ui.heading("Share my screen");
-                ui.add_space(6.0);
-                if self.running {
-                    ui.label(format!("Preset: {}", self.preset));
-                    ui.label(format!("Source: {}", self.source.label()));
-                    ui.label(format!("Audio: {}", self.audio.label()));
-                    ui.label(format!("Encoder: {}", self.encoder.label()));
-                    ui.label(format!(
-                        "Cursor: {}",
-                        if self.show_cursor { "shown" } else { "hidden" }
-                    ));
-                } else {
-                    egui::ComboBox::from_label("Preset")
-                        .selected_text(self.preset.clone())
-                        .show_ui(ui, |ui| {
-                            for p in PRESETS.iter() {
-                                ui.selectable_value(&mut self.preset, p.name.to_string(), p.name);
-                            }
-                        });
-                    egui::ComboBox::from_label("Source")
-                        .selected_text(self.source.label().to_string())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.source, SourceKind::Synthetic, "synthetic (test pattern)");
-                            ui.selectable_value(&mut self.source, SourceKind::Screen, "screen (real display)");
-                        });
-                    egui::ComboBox::from_label("Audio")
-                        .selected_text(self.audio.label().to_string())
-                        .show_ui(ui, |ui| {
-                            for label in AudioMode::all_labels() {
-                                if let Ok(mode) = AudioMode::parse(label) {
-                                    ui.selectable_value(&mut self.audio, mode, label);
-                                }
-                            }
-                        });
-                    egui::ComboBox::from_label("Encoder")
-                        .selected_text(self.encoder.label().to_string())
-                        .show_ui(ui, |ui| {
-                            for label in EncoderKind::all_labels() {
-                                if let Ok(kind) = EncoderKind::parse(label) {
-                                    ui.selectable_value(&mut self.encoder, kind, label);
-                                }
-                            }
-                        });
-                    ui.add(egui::Checkbox::new(&mut self.show_cursor, "Show mouse cursor"));
-                }
-                ui.add_space(10.0);
-                let btn = if self.running { "⏹  Stop sharing" } else { "▶  Start sharing" };
-                if ui
-                    .add(egui::Button::new(egui::RichText::new(btn).strong()).min_size(egui::vec2(220.0, 36.0)))
-                    .clicked()
-                {
-                    if self.running {
-                        self.stop_streaming();
-                    } else {
-                        self.start_streaming();
-                    }
-                }
-                ui.add_space(8.0);
-                if self.running {
-                    ui.label("Browser viewers: open this URL on the LAN");
-                    ui.horizontal(|ui| {
-                        ui.monospace(&self.join_url);
-                        if ui.button("Copy").clicked() {
-                            ctx.copy_text(self.join_url.clone());
-                        }
-                    });
-                    if let Some(snap) = &snapshot {
-                        egui::CollapsingHeader::new("Stream stats")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for line in stats_summary(snap) {
-                                    ui.label(line);
-                                }
-                            });
-                    } else {
-                        ui.label("Starting pipeline…");
-                    }
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "Viewers can also watch in a browser at the URL shown while live — no install needed.",
-                        )
-                        .color(egui::Color32::GRAY)
-                        .small(),
-                    );
-                }
-                if let Some(note) = &self.note {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(note.clone()).color(egui::Color32::from_rgb(255, 200, 90)));
-                }
-                if let Some(err) = &self.error {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(err.clone()).color(egui::Color32::from_rgb(255, 110, 110)));
-                }
+                self.brand_bar(ui);
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Streams on your network");
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} found — streamcast apps on this LAN appear automatically.",
-                    self.tiles.len()
-                ))
-                .color(egui::Color32::GRAY)
-                .small(),
-            );
-            ui.add_space(8.0);
-            if self.tiles.is_empty() {
-                ui.group(|ui| {
-                    ui.label("No streams found yet.");
-                    ui.label(
-                        egui::RichText::new(
-                            "Start sharing above, or open streamcast on another device on this network — it will show up here within a few seconds.",
-                        )
-                        .color(egui::Color32::GRAY),
-                    );
-                });
-                return;
-            }
-            let cols = if ui.available_width() > 720.0 { 2 } else { 1 };
-            let mut clicked: Option<usize> = None;
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("tiles")
-                    .num_columns(cols)
-                    .spacing([12.0, 12.0])
-                    .show(ui, |ui| {
-                        for (idx, tile) in self.tiles.iter().enumerate() {
-                            ui.group(|ui| {
-                                ui.set_width(330.0);
-                                ui.horizontal(|ui| {
-                                    let icon = if tile.is_self { "🟢" } else { "▶" };
-                                    ui.label(format!("{icon} {}", tile.name));
-                                    if tile.is_self {
-                                        ui.label(egui::RichText::new("You").strong().color(egui::Color32::from_rgb(120, 200, 255)));
-                                    }
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let watching = tile.worker.is_some();
-                                        let label = if watching { "Stop" } else { "Watch" };
-                                        if ui.small_button(label).clicked() {
-                                            clicked = Some(idx);
-                                        }
-                                    });
-                                });
-                                ui.label(
-                                    egui::RichText::new(format!("{}:{}", tile.group, tile.port))
-                                        .color(egui::Color32::GRAY)
-                                        .small(),
-                                );
-                                if let Some(err) = &tile.error {
-                                    ui.label(egui::RichText::new(err.clone()).color(egui::Color32::from_rgb(255, 110, 110)));
-                                }
-                                if tile.worker.is_some() {
-                                    if let Some(tex) = &tile.texture {
-                                        ui.add(egui::Image::new((tex.id(), egui::vec2(312.0, 176.0))));
-                                    } else {
-                                        ui.label("Waiting for video… (joins at the next keyframe)");
-                                    }
-                                    let (au, opus) = tile
-                                        .worker
-                                        .as_ref()
-                                        .map(|w| {
-                                            (
-                                                w.counters.au.load(Ordering::Relaxed),
-                                                w.counters.opus.load(Ordering::Relaxed),
-                                            )
-                                        })
-                                        .unwrap_or((0, 0));
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{:.0} fps · {} video frames · {} audio packets",
-                                            tile.fps, au, opus
-                                        ))
-                                        .color(egui::Color32::GRAY)
-                                        .small(),
-                                    );
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new("Not watching — press Watch to view here.")
-                                            .color(egui::Color32::GRAY),
-                                    );
-                                }
-                            });
-                        }
-                    });
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(320.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ctx, |ui| {
+                self.share_card(ui, ctx);
+                ui.add_space(12.0);
+                self.stream_list(ui);
             });
-            if let Some(idx) = clicked {
-                self.toggle_watch(idx);
-            }
-        });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+            .show(ctx, |ui| {
+                self.viewer(ui);
+            });
     }
 }
 
@@ -851,7 +1267,10 @@ pub fn run(settings: Settings) -> anyhow::Result<()> {
     eframe::run_native(
         "streamcast",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(settings, runtime)))),
+        Box::new(move |cc| {
+            apply_theme(&cc.egui_ctx);
+            Ok(Box::new(App::new(settings, runtime)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe runtime error: {e}"))?;
     Ok(())
@@ -900,5 +1319,22 @@ mod tests {
     fn tile_frame_size_matches_normalized_dims() {
         assert_eq!(FRAME_BYTES, TILE_W * TILE_H * 3);
         assert!(FFMPEG_VF.contains("640:360"));
+    }
+
+    #[test]
+    fn fit_16_9_letterboxes_both_ways() {
+        // Wide box: height-limited.
+        let s = fit_16_9(egui::vec2(1000.0, 360.0));
+        assert!((s.x - 640.0).abs() < 0.01 && (s.y - 360.0).abs() < 0.01, "{s:?}");
+        // Tall box: width-limited.
+        let s = fit_16_9(egui::vec2(640.0, 1000.0));
+        assert!((s.x - 640.0).abs() < 0.01 && (s.y - 360.0).abs() < 0.01, "{s:?}");
+    }
+
+    #[test]
+    fn avatar_color_is_stable_and_in_palette() {
+        let c = avatar_color("streamcast-18f2c7");
+        assert_eq!(c, avatar_color("streamcast-18f2c7"));
+        assert!(AVATAR_COLORS.contains(&c));
     }
 }
