@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Android fullscreen viewer: a **Fullscreen** button plays the stream
+  alone in landscape with the system bars hidden; tapping the video
+  toggles the overlay controls, back exits fullscreen first, and the
+  activity handles rotation itself (`configChanges`) so the decoder
+  and stream keep running across the flip. The viewer aspect-fits the
+  decoded frame in both orientations.
+
 - Phase 2: audio over WebRTC (Opus, 48 kHz stereo, 20 ms frames via
   libopus). Modes `--audio off|system|mic|both|synthetic` (GUI picker,
   default system+mic): system output and microphone are captured via
