@@ -86,6 +86,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-session receive (`start_receive_for` / `poll_unit_for`)
   alongside the single-session JNI API.
 
+### Changed
+
+- UI mockup adopted in both shells (chat-app metaphor for
+  streaming only: home = nearby streams list, opening a stream =
+  one viewer, sharing = pinned "You" entry). Dark palette
+  (`#0E1116` background, `#171C23` surface, `#3D7BFD` accent, red
+  LIVE), rounded cards, per-stream avatar colors hashed from the
+  instance id.
+  - egui (PC): sidebar with the Share card and nearby list, single
+    viewer in the main area (the tile grid is gone), preset/source/
+    audio/encoder as dropdowns, stats collapsed into the Share card.
+  - Android: chat-style home with the pinned "You" card, nearby
+    stream cards, broadcast FAB and a full-screen viewer overlay
+    (top bar with name/LIVE, bottom "Stop watching" strip). The
+    "You" card has ONE toggling button — "Go live" opens a settings
+    panel (preset chips, audio/encoder rows) and becomes "Stop"
+    while publishing; the two never show at once. Presets map to
+    capture size, encoder fps and bitrate. Still dependency-free
+    platform views styled like Material 3 (no AndroidX artifacts).
+
 ### Fixed
 
 - Fine-tuning batch: exited streams now disappear from every shell
