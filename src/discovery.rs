@@ -15,7 +15,7 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SERVICE_TYPE: &str = "_streamcast._udp.local.";
 
@@ -139,13 +139,81 @@ impl Advertiser {
         Ok(Self { daemon, fullname })
     }
 
+    /// Withdraw the advertisement and WAIT for the goodbye records
+    /// to be sent (unregister is async; without this the process
+    /// could exit first and peers keep the stale entry until TTL).
     pub fn unregister(self) {
-        let _ = self.daemon.unregister(&self.fullname);
-        tracing::debug!("mDNS advertisement withdrawn ({})", self.fullname);
+        match self.daemon.unregister(&self.fullname) {
+            Ok(status) => {
+                let done = status.recv_timeout(Duration::from_secs(2));
+                tracing::debug!(
+                    "mDNS advertisement withdrawn ({}, {done:?})",
+                    self.fullname
+                );
+            }
+            Err(e) => tracing::debug!("mDNS unregister failed ({}): {e}", self.fullname),
+        }
     }
 
     pub fn fullname(&self) -> &str {
         &self.fullname
+    }
+}
+
+/// How long a discovered stream may go without a (re-)resolve
+/// before we synthesize a removal for it. Graceful exits arrive
+/// promptly as goodbye records; this only covers crashes/kills
+/// that never withdraw. Must exceed the SRV/host record refresh
+/// cycle (120 s TTL, refreshed at ~80%) so a live publisher that
+/// is merely re-resolving is never falsely expired.
+pub const STALE_AFTER: Duration = Duration::from_secs(150);
+
+/// Maps mDNS fullnames to TXT instance ids and tracks last-seen
+/// times. Shells key streams by instance id, but `ServiceRemoved`
+/// carries only the fullname (e.g.
+/// `myhost-a1b2c3._streamcast._udp.local.`) — without this mapping
+/// removals never match a tile/entry and exited streams stack up
+/// in every shell forever.
+#[derive(Default)]
+struct DiscoveryTracker {
+    fullname_to_id: HashMap<String, String>,
+    last_seen: HashMap<String, Instant>,
+}
+
+impl DiscoveryTracker {
+    fn resolved(&mut self, fullname: String, id: String, now: Instant) {
+        self.fullname_to_id.insert(fullname, id.clone());
+        self.last_seen.insert(id, now);
+    }
+
+    /// Returns the instance id for a removed fullname: the mapped
+    /// id when known, else the fullname itself (legacy fallback).
+    fn removed(&mut self, fullname: &str) -> String {
+        match self.fullname_to_id.remove(fullname) {
+            Some(id) => {
+                self.last_seen.remove(&id);
+                id
+            }
+            None => fullname.to_string(),
+        }
+    }
+
+    /// Instance ids unseen for longer than `stale` (removed from
+    /// tracking); the caller emits `Removed` for each.
+    fn expire(&mut self, now: Instant, stale: Duration) -> Vec<String> {
+        let expired: Vec<String> = self
+            .last_seen
+            .iter()
+            .filter(|(_, t)| now.duration_since(**t) > stale)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            self.last_seen.remove(id);
+        }
+        if !expired.is_empty() {
+            self.fullname_to_id.retain(|_, id| !expired.contains(id));
+        }
+        expired
     }
 }
 
@@ -167,7 +235,23 @@ pub fn browse() -> Result<
     let handle = std::thread::Builder::new()
         .name("mdns-browse".into())
         .spawn(move || {
-            while let Ok(ev) = events.recv() {
+            let mut tracker = DiscoveryTracker::default();
+            loop {
+                // 1 s tick even with no mDNS traffic, so staleness
+                // expiry runs for crashed publishers too.
+                let ev = match events.recv_timeout(Duration::from_secs(1)) {
+                    Ok(ev) => ev,
+                    Err(mdns_sd::RecvTimeoutError::Timeout) => {
+                        for id in tracker.expire(Instant::now(), STALE_AFTER) {
+                            tracing::debug!("mDNS stream {id} stale (no re-resolve); expiring");
+                            if tx.send(DiscoveryEvent::Removed(id)).is_err() {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(mdns_sd::RecvTimeoutError::Disconnected) => break,
+                };
                 let out = match ev {
                     ServiceEvent::ServiceResolved(resolved) => {
                         let props: HashMap<String, String> = resolved
@@ -185,11 +269,20 @@ pub fn browse() -> Result<
                             .unwrap_or_else(|| resolved.get_fullname().to_string());
                         let addrs: Vec<Ipv4Addr> =
                             resolved.get_addresses_v4().iter().copied().collect();
-                        stream_from_txt(id.clone(), name, addrs, &props)
-                            .map(DiscoveryEvent::Found)
+                        tracker.resolved(
+                            resolved.get_fullname().to_string(),
+                            id.clone(),
+                            Instant::now(),
+                        );
+                        stream_from_txt(id, name, addrs, &props).map(DiscoveryEvent::Found)
                     }
-                    ServiceEvent::ServiceRemoved(fullname, _ty) => {
-                        Some(DiscoveryEvent::Removed(fullname))
+                    // mdns-sd constructs this as (type_domain,
+                    // instance_fullname) in practice, despite the
+                    // doc comment's ordering hint: taking the first
+                    // field as the fullname meant removals carried
+                    // "_streamcast._udp.local." and matched no id.
+                    ServiceEvent::ServiceRemoved(_ty, fullname) => {
+                        Some(DiscoveryEvent::Removed(tracker.removed(&fullname)))
                     }
                     _ => None,
                 };
@@ -238,6 +331,42 @@ mod tests {
         let mut bad = HashMap::new();
         bad.insert("mcast".into(), "not-an-addr".into());
         assert!(stream_from_txt("x".into(), "n".into(), vec![], &bad).is_none());
+    }
+
+    #[test]
+    fn tracker_maps_removed_fullname_to_instance_id() {
+        let mut t = DiscoveryTracker::default();
+        let now = Instant::now();
+        t.resolved(
+            "myhost-a1b2c3._streamcast._udp.local.".into(),
+            "a1b2c3deadbeef".into(),
+            now,
+        );
+        // Removal carries only the fullname; shells key by id.
+        assert_eq!(
+            t.removed("myhost-a1b2c3._streamcast._udp.local."),
+            "a1b2c3deadbeef"
+        );
+        // Unknown fullname falls back to itself.
+        assert_eq!(t.removed("unknown._streamcast._udp.local."), "unknown._streamcast._udp.local.");
+    }
+
+    #[test]
+    fn tracker_expires_stale_but_not_fresh_streams() {
+        let mut t = DiscoveryTracker::default();
+        let now = Instant::now();
+        t.resolved("old._streamcast._udp.local.".into(), "old".into(), now);
+        t.resolved(
+            "new._streamcast._udp.local.".into(),
+            "new".into(),
+            now + Duration::from_secs(100),
+        );
+        let expired = t.expire(now + Duration::from_secs(151), Duration::from_secs(150));
+        assert_eq!(expired, vec!["old".to_string()]);
+        // Expiry also drops the fullname mapping (no later stale hit).
+        assert_eq!(t.removed("old._streamcast._udp.local."), "old._streamcast._udp.local.");
+        // Fresh stream still maps correctly afterwards.
+        assert_eq!(t.removed("new._streamcast._udp.local."), "new");
     }
 
     #[test]

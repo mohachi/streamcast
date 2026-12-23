@@ -12,6 +12,16 @@ use std::time::{Duration, Instant};
 /// used inside the pipeline thread (see `runtime::spawn_pipeline`).
 pub trait FrameSource {
     fn next_frame(&mut self) -> Option<Frame>;
+    /// Wait at most `timeout` for a frame. Sources that block
+    /// (Wayland/PipeWire) override this so the pipeline can tick
+    /// at the preset frame rate and duplicate the last frame on
+    /// timeout — a damage-driven capture otherwise only produces
+    /// frames on screen changes, and downstream encoders hold
+    /// each frame until the next one arrives (seconds of lag on
+    /// a static screen). Immediate sources keep the default.
+    fn next_frame_timeout(&mut self, _timeout: Duration) -> Option<Frame> {
+        self.next_frame()
+    }
     fn label(&self) -> &'static str;
 }
 

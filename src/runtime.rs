@@ -56,6 +56,28 @@ pub struct PipelineHandle {
     pub fallback_note: Option<String>,
 }
 
+impl PipelineHandle {
+    /// Stop and wait (bounded) for the pipeline thread to finish.
+    /// For process-exit paths only: the thread's mDNS goodbye must
+    /// be flushed before the process dies, otherwise peers keep the
+    /// stale advertisement until TTL. Never call mid-session from a
+    /// UI thread (portal teardown can take ~1 s).
+    pub fn stop_and_wait(mut self, timeout: Duration) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self._join.take() {
+            let deadline = Instant::now() + timeout;
+            while !join.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if join.is_finished() {
+                let _ = join.join();
+            }
+            // Timeout: dropping the handle detaches; the thread still
+            // observes the stop flag on its own.
+        }
+    }
+}
+
 impl Drop for PipelineHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -260,6 +282,9 @@ pub fn spawn_pipeline(
             // drifting ~0.2ms/frame ahead of wall time.)
             let mut prev_au_ts: Option<Instant> = None;
             let mut prev_low_au_ts: Option<Instant> = None;
+            // Latest real captured frame, kept for duplicate ticks
+            // (see the loop below).
+            let mut last_frame: Option<Frame> = None;
             #[cfg(feature = "webrtc")]
             let mut h264_enc: Option<crate::h264::VideoEncoder> = None;
             #[cfg(feature = "webrtc")]
@@ -273,14 +298,69 @@ pub fn spawn_pipeline(
 
             while !stop_thread.load(Ordering::Relaxed) {
                 let cycle_start = Instant::now();
-                match source.next_frame() {
+                // Constant-rate output: wait at most one frame
+                // interval for a fresh capture. Screen capture is
+                // damage-driven (a static screen produces ~1 fps
+                // or nothing), but the VAAPI encoder holds a frame
+                // before emitting it and the AUD splitter only
+                // releases an AU once the NEXT AU arrives — so on
+                // a static screen each frame sat until the next
+                // screen change (~2 s behind with a 1 Hz clock).
+                // When no fresh frame arrives and H.264 consumers
+                // exist, re-encode the last frame as a duplicate
+                // tick: identical P-frames are tiny, the encoder
+                // FIFO stays drained, and the RTP clock advances
+                // at wall rate. (Measured: egui repainting on the
+                // captured workspace masked this completely.)
+                let mut is_duplicate = false;
+                match source.next_frame_timeout(interval) {
                     Some(frame) => {
                         failures = 0;
                         stats.inc_captured();
+                        last_frame = Some(frame.clone());
                         if queue.push_drop_oldest(frame).is_some() {
                             stats.inc_dropped(1);
                         }
-                        if let Some(frame) = queue.pop() {
+                    }
+                    None => {
+                        #[cfg(all(feature = "webrtc", feature = "multicast"))]
+                        let dup_wanted = state.webrtc.as_ref().map_or(false, |h| {
+                            h.viewer_count() > 0 || h.multicast_active()
+                        });
+                        #[cfg(all(feature = "webrtc", not(feature = "multicast")))]
+                        let dup_wanted =
+                            state.webrtc.as_ref().map_or(false, |h| h.viewer_count() > 0);
+                        #[cfg(not(feature = "webrtc"))]
+                        let dup_wanted = false;
+                        if dup_wanted {
+                            if let Some(last) = &last_frame {
+                                let mut dup = last.clone();
+                                dup.captured_at = Instant::now();
+                                is_duplicate = true;
+                                if queue.push_drop_oldest(dup).is_some() {
+                                    stats.inc_dropped(1);
+                                }
+                            }
+                        } else if last_frame.is_none() {
+                            failures += 1;
+                            if failures > 60 {
+                                tracing::warn!(
+                                    "capture failing repeatedly ({}x); pausing 500ms",
+                                    failures
+                                );
+                                std::thread::sleep(Duration::from_millis(500));
+                                failures = 0;
+                            } else {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            continue;
+                        }
+                        // last_frame.is_some() but no H.264 consumer:
+                        // an idle static screen, not a failure — fall
+                        // through and wait again next tick.
+                    }
+                }
+                if let Some(frame) = queue.pop() {
                             let (tw, th) = scaled_dims(frame.width, frame.height, box_w, box_h);
                             stats.width.store(tw, Ordering::Relaxed);
                             stats.height.store(th, Ordering::Relaxed);
@@ -307,7 +387,10 @@ pub fn spawn_pipeline(
                             // every viewer on WebRTC the encode-once JPEG
                             // was pure waste (and polluted the adaptive
                             // step-down signal).
-                            let need_jpeg = state.mjpeg_viewer_count() > 0;
+                            // Duplicates exist only to keep the H.264
+                            // path flowing; re-encoding JPEG for them
+                            // would be pure waste.
+                            let need_jpeg = !is_duplicate && state.mjpeg_viewer_count() > 0;
                             // CPU resize is now lazy: only MJPEG and the
                             // software encoder need it. VAAPI scales on
                             // GPU from the full capture frame.
@@ -527,19 +610,6 @@ pub fn spawn_pipeline(
                                         since_step = 0;
                                     }
                             }
-                        }
-                    }
-                    None => {
-                        failures += 1;
-                        if failures > 60 {
-                            tracing::warn!("capture failing repeatedly ({}x); pausing 500ms", failures);
-                            std::thread::sleep(Duration::from_millis(500));
-                            failures = 0;
-                        } else {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        continue;
-                    }
                 }
                 // Pace to the preset fps; if we are behind, do NOT sleep —
                 // the latency queue already discarded stale work.
@@ -596,7 +666,7 @@ pub async fn run_headless(
         .map_err(|e| tracing::warn!("webrtc disabled: {e}"))
         .ok(),
     );
-    let _pipeline = spawn_pipeline(state.clone(), preset, source_kind, opts);
+    let pipeline = spawn_pipeline(state.clone(), preset, source_kind, opts);
 
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     let local = listener.local_addr()?;
@@ -608,6 +678,9 @@ pub async fn run_headless(
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
+    // Let the pipeline thread withdraw its mDNS advertisement
+    // before exiting (otherwise peers keep a dead entry until TTL).
+    pipeline.stop_and_wait(Duration::from_secs(2));
     Ok(())
 }
 

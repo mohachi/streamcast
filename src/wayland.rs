@@ -216,9 +216,13 @@ impl WaylandSource {
 
 impl FrameSource for WaylandSource {
     fn next_frame(&mut self) -> Option<Frame> {
+        self.next_frame_timeout(Duration::from_millis(500))
+    }
+
+    fn next_frame_timeout(&mut self, timeout: Duration) -> Option<Frame> {
         let (lock, cvar) = &*self.slot;
         let mut guard = lock.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(f) = guard.frame.take() {
                 return Some(f);
@@ -226,12 +230,12 @@ impl FrameSource for WaylandSource {
             if guard.finished || self.stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return None;
             }
-            let (g, _) = cvar
-                .wait_timeout(guard, Duration::from_millis(50))
-                .unwrap();
+            let wait = Duration::from_millis(50).min(deadline.duration_since(now));
+            let (g, _) = cvar.wait_timeout(guard, wait).unwrap();
             guard = g;
         }
     }

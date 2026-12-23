@@ -207,6 +207,10 @@ struct Tile {
     fps: f32,
     prev_au: u64,
     last_fps_at: Instant,
+    /// Last time a decoded frame landed in `texture` (silence
+    /// detection: a publisher that dies without a goodbye leaves
+    /// the tile frozen on its last frame until discovery expiry).
+    last_frame_at: Option<Instant>,
     error: Option<String>,
 }
 
@@ -223,6 +227,7 @@ impl Tile {
             fps: 0.0,
             prev_au: 0,
             last_fps_at: Instant::now(),
+            last_frame_at: None,
             error: None,
         }
     }
@@ -481,6 +486,7 @@ impl App {
                                 fps: 0.0,
                                 prev_au: 0,
                                 last_fps_at: Instant::now(),
+                                last_frame_at: None,
                                 error: None,
                             },
                         );
@@ -513,6 +519,7 @@ impl App {
                 self.tiles[idx].error = None;
                 self.tiles[idx].prev_au = 0;
                 self.tiles[idx].last_fps_at = Instant::now();
+                self.tiles[idx].last_frame_at = None;
             }
             Err(e) => {
                 self.tiles[idx].error = Some(e);
@@ -531,6 +538,7 @@ impl App {
                 }
             }
             if let Some(frame) = latest {
+                tile.last_frame_at = Some(Instant::now());
                 let image = ColorImage::from_rgb([TILE_W, TILE_H], &frame);
                 match &mut tile.texture {
                     Some(tex) => tex.set(image, egui::TextureOptions::default()),
@@ -552,12 +560,31 @@ impl App {
                 tile.prev_au = au;
                 tile.last_fps_at = now;
             }
+            // Silent publisher (crashed without a goodbye, or a
+            // stalled feed): drop the frozen last frame back to
+            // the "Waiting for video…" placeholder instead of
+            // showing a misleading still. 5 s tolerates sparse
+            // damage-driven publishers between screen changes.
+            if tile.texture.is_some()
+                && tile
+                    .last_frame_at
+                    .map_or(true, |t| t.elapsed() > Duration::from_secs(5))
+            {
+                tile.texture = None;
+                tile.fps = 0.0;
+            }
         }
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
+        // Window close: give the pipeline thread a moment to finish
+        // so its mDNS goodbye is flushed before the process exits.
+        // (The Stop button path keeps the async detach: no UI freeze.)
+        if let Some(p) = self.pipeline.take() {
+            p.stop_and_wait(Duration::from_secs(2));
+        }
         self.stop_streaming();
         for tile in &mut self.tiles {
             tile.stop_worker();
