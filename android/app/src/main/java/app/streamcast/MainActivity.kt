@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.ColorDrawable
@@ -16,6 +18,7 @@ import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
@@ -23,6 +26,8 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -107,6 +112,16 @@ class MainActivity : Activity() {
     private lateinit var viewerMeta: TextView
     private lateinit var viewerStats: TextView
     private lateinit var textureView: TextureView
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var fsBtn: TextView
+    private lateinit var fab: TextView
+    /** Fullscreen = video only, landscape, system bars hidden. */
+    private var fullscreen = false
+    private var prevOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    /** Decoded video dimensions (for aspect-fit on rotation). */
+    @Volatile private var videoW = 0
+    @Volatile private var videoH = 0
 
     // Receiver state
     @Volatile private var surface: Surface? = null
@@ -175,14 +190,21 @@ class MainActivity : Activity() {
         }
     }
 
-    @Deprecated("Platform back: close the viewer first, then leave.")
+    @Deprecated("Platform back: leave fullscreen, then close the viewer, then leave.")
     override fun onBackPressed() {
-        if (::viewerRoot.isInitialized && viewerRoot.visibility == View.VISIBLE) {
+        if (fullscreen) {
+            toggleFullscreen()
+        } else if (::viewerRoot.isInitialized && viewerRoot.visibility == View.VISIBLE) {
             stopReceiving()
         } else {
             @Suppress("DEPRECATION")
             super.onBackPressed()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        fitTexture()
     }
 
     override fun onDestroy() {
@@ -295,11 +317,6 @@ class MainActivity : Activity() {
         thumb.addView(youLiveBadge, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply { gravity = Gravity.TOP or Gravity.START; leftMargin = dp(6); topMargin = dp(5) })
-        thumb.addView(View(this).apply {
-            setBackground(rounded(Color.parseColor("#1B2434"), 3, Color.parseColor("#33405A")))
-        }, FrameLayout.LayoutParams(dp(48), dp(24)).apply {
-            gravity = Gravity.BOTTOM or Gravity.START; leftMargin = dp(10); bottomMargin = dp(7)
-        })
         youCard.addView(thumb)
 
         val youCol = LinearLayout(this).apply {
@@ -342,7 +359,7 @@ class MainActivity : Activity() {
         content.addView(emptyView)
 
         // Broadcast FAB.
-        val fab = tv("+", 24f, Color.WHITE).apply {
+        fab = tv("+", 24f, Color.WHITE).apply {
             gravity = Gravity.CENTER
             background = rounded(COL_ACCENT, 16)
             elevation = dp(6).toFloat()
@@ -368,6 +385,16 @@ class MainActivity : Activity() {
         // composites as a regular GPU texture and avoids it.
         textureView = TextureView(this).apply {
             visibility = View.GONE
+            // In fullscreen a tap toggles the overlay controls
+            // (they auto-hide so only the stream is visible).
+            isClickable = true
+            setOnClickListener {
+                if (fullscreen) {
+                    val show = topBar.visibility != View.VISIBLE
+                    topBar.visibility = if (show) View.VISIBLE else View.GONE
+                    bottomBar.visibility = if (show) View.VISIBLE else View.GONE
+                }
+            }
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                     this@MainActivity.surfaceTexture = st
@@ -390,7 +417,7 @@ class MainActivity : Activity() {
             Gravity.CENTER))
 
         // Top bar over the video (gradient scrim).
-        val topBar = LinearLayout(this).apply {
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(26))
@@ -412,7 +439,7 @@ class MainActivity : Activity() {
         ).apply { gravity = Gravity.TOP })
 
         // Bottom control strip.
-        val bottomBar = LinearLayout(this).apply {
+        bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(30), dp(12), dp(20))
@@ -424,6 +451,13 @@ class MainActivity : Activity() {
             background = rounded(COL_LIVE_SOFT, 999, COL_LIVE)
             setOnClickListener { stopReceiving() }
         })
+        bottomBar.addView(View(this), LinearLayout.LayoutParams(dp(6), 1))
+        fsBtn = tv("Fullscreen", 10.5f, COL_TEXT, true).apply {
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = rounded(COL_RAISED, 999, COL_LINE)
+            setOnClickListener { toggleFullscreen() }
+        }
+        bottomBar.addView(fsBtn)
         bottomBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         viewerStats = tv("", 9f, Color.parseColor("#99A3AF"))
         bottomBar.addView(viewerStats)
@@ -651,6 +685,8 @@ class MainActivity : Activity() {
         receiving = true
         viewingId = entry.id
         firstRtpTs = null
+        videoW = 0
+        videoH = 0
         // Keep the screen on while watching (don't lock mid-stream);
         // cleared in stopReceiving.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -659,6 +695,7 @@ class MainActivity : Activity() {
         viewerStats.text = ""
         textureView.visibility = View.VISIBLE
         homeRoot.visibility = View.GONE
+        fab.visibility = View.GONE
         viewerRoot.visibility = View.VISIBLE
         Thread { receiveLoop(entry.name) }.apply { isDaemon = true }.start()
     }
@@ -672,10 +709,18 @@ class MainActivity : Activity() {
         // runOnUiThread is safe from any thread (and runs inline
         // when already on the UI thread).
         runOnUiThread {
+            if (fullscreen) {
+                fullscreen = false
+                applyFullscreen()
+            }
             if (::textureView.isInitialized) textureView.visibility = View.GONE
             if (::viewerRoot.isInitialized) viewerRoot.visibility = View.GONE
             if (::homeRoot.isInitialized) homeRoot.visibility = View.VISIBLE
+            if (::fab.isInitialized) fab.visibility = View.VISIBLE
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // Neutral close message; the stream-ended path below
+            // overwrites it right after when applicable.
+            if (::statusView.isInitialized) statusView.text = "stopped watching"
         }
         synchronized(decoderLock) {
             decoder?.let {
@@ -686,6 +731,79 @@ class MainActivity : Activity() {
             surface?.let { try { it.release() } catch (_: Exception) {} }
             surface = null
         }
+    }
+
+    // ---------- fullscreen (stream only, landscape) ----------
+
+    /** Toggle fullscreen: video only, forced landscape, system bars
+     *  hidden. A tap on the video brings the overlay controls back;
+     *  back exits fullscreen first. */
+    private fun toggleFullscreen() {
+        fullscreen = !fullscreen
+        applyFullscreen()
+    }
+
+    private fun applyFullscreen() {
+        if (!::topBar.isInitialized || !::bottomBar.isInitialized) return
+        if (fullscreen) {
+            prevOrientation = requestedOrientation
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            hideSystemBars()
+            topBar.visibility = View.GONE
+            bottomBar.visibility = View.GONE
+            fsBtn.text = "Exit"
+        } else {
+            requestedOrientation = prevOrientation
+            showSystemBars()
+            topBar.visibility = View.VISIBLE
+            bottomBar.visibility = View.VISIBLE
+            fsBtn.text = "Fullscreen"
+        }
+        fitTexture()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.apply {
+                hide(WindowInsets.Type.systemBars())
+                systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun showSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(true)
+            window.insetsController?.show(WindowInsets.Type.systemBars())
+        } else {
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
+    }
+
+    /** Aspect-fit the TextureView inside the current screen (re-run
+     *  on rotation). */
+    private fun fitTexture() {
+        if (!::textureView.isInitialized || videoW <= 0 || videoH <= 0) return
+        val dm = resources.displayMetrics
+        var w = dm.widthPixels
+        var h = (w.toFloat() * videoH / videoW).toInt().coerceAtLeast(1)
+        if (h > dm.heightPixels) {
+            h = dm.heightPixels
+            w = (h.toFloat() * videoW / videoH).toInt().coerceAtLeast(1)
+        }
+        textureView.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
     }
 
     private fun ensureDecoder(au: ByteArray): MediaCodec? {
@@ -719,11 +837,9 @@ class MainActivity : Activity() {
                 // Fit the TextureView height to the stream aspect
                 // (the default square area would stretch 16:9).
                 runOnUiThread {
-                    val w = resources.displayMetrics.widthPixels
-                    val h = (w.toFloat() * info.height / info.width).toInt().coerceAtLeast(1)
-                    textureView.layoutParams = FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, h, Gravity.CENTER
-                    )
+                    videoW = info.width
+                    videoH = info.height
+                    fitTexture()
                     viewerMeta.text = "${info.width}x${info.height}"
                 }
                 return codec
