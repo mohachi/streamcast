@@ -42,6 +42,37 @@ impl PipelineOpts {
     }
 }
 
+/// RTP duration for the next access unit on the sender timeline.
+///
+/// The media clock receivers see must advance at wall-clock rate:
+/// durations are the capture-time spacing between published AUs, which
+/// telescopes to real elapsed time. Two distortions used to break that:
+/// - a non-positive delta (two AUs sharing a capture stamp, e.g. the
+///   encoder emitting a burst for one queued input) was floored to
+///   1 ms, so media time ran FASTER than wall time (measured +8 ms/s at
+///   720p60 via the hub's media-clock watchdog: compressed receiver PTS
+///   → frames flushed/jumped);
+/// - a stale reference across encoder recreation produced one huge
+///   delta (the caller resets the reference when it recreates).
+///
+/// Non-positive deltas now contribute ZERO media time and keep the
+/// last positive reference, so the next real frame closes the gap
+/// exactly. Large gaps are passed through uncapped: capping them would
+/// permanently lose media time (the clock then runs slow vs wall and
+/// the receiver's buffer grows into lag).
+fn rtp_duration(prev: &mut Option<Instant>, ts: Instant, fallback: Duration) -> Duration {
+    let Some(p) = *prev else {
+        *prev = Some(ts);
+        return fallback;
+    };
+    let d = ts.saturating_duration_since(p);
+    if d.is_zero() {
+        return Duration::ZERO;
+    }
+    *prev = Some(ts);
+    d
+}
+
 /// Owns the stop flag for the capture/encode thread. Drop = stop.
 ///
 /// Deliberately does NOT join the thread on drop: drop happens on the
@@ -465,6 +496,10 @@ pub fn spawn_pipeline(
                                                     );
                                                 }
                                                 h264_enc = enc;
+                                                // Fresh encoder: its capture
+                                                // stamps are unrelated to the
+                                                // old one's (see rtp_duration).
+                                                prev_au_ts = None;
                                                 // Creation stalls (spawn/probe
                                                 // leftovers) must not count
                                                 // toward adaptive step-down.
@@ -497,16 +532,7 @@ pub fn spawn_pipeline(
                                                             }
                                                         }
                                                         for (ts, au) in aus {
-                                                            let au_dur = match prev_au_ts {
-                                                                Some(p) => ts
-                                                                    .duration_since(p)
-                                                                    .clamp(
-                                                                        Duration::from_millis(1),
-                                                                        Duration::from_millis(250),
-                                                                    ),
-                                                                None => rtp_dur,
-                                                            };
-                                                            prev_au_ts = Some(ts);
+                                                            let au_dur = rtp_duration(&mut prev_au_ts, ts, rtp_dur);
                                                             hub.publish_access_unit(&au, ts, au_dur);
                                                         }
                                                     }
@@ -549,6 +575,7 @@ pub fn spawn_pipeline(
                                                     hw_unavailable = true;
                                                 }
                                                 h264_low_enc = enc;
+                                                prev_low_au_ts = None;
                                             }
                                             if let Some(enc) = h264_low_enc.as_mut() {
                                                 let low_resized: Option<Frame> = if enc.is_vaapi() {
@@ -571,16 +598,11 @@ pub fn spawn_pipeline(
                                                 ) {
                                                     Ok(aus) => {
                                                         for (ts, au) in aus {
-                                                            let au_dur = match prev_low_au_ts {
-                                                                Some(p) => ts
-                                                                    .duration_since(p)
-                                                                    .clamp(
-                                                                        Duration::from_millis(1),
-                                                                        Duration::from_millis(250),
-                                                                    ),
-                                                                None => rtp_dur,
-                                                            };
-                                                            prev_low_au_ts = Some(ts);
+                                                            let au_dur = rtp_duration(
+                                                                &mut prev_low_au_ts,
+                                                                ts,
+                                                                rtp_dur,
+                                                            );
                                                             hub.publish_low_access_unit(
                                                                 &au, ts, au_dur,
                                                             );
@@ -689,6 +711,39 @@ mod tests {
     use super::*;
     use crate::config::PRESETS;
     use std::time::Duration as StdDuration;
+
+    #[test]
+    fn rtp_duration_telescopes_to_wall_clock() {
+        let t0 = Instant::now();
+        let mut prev = None;
+        // First AU uses the fallback.
+        assert_eq!(rtp_duration(&mut prev, t0, StdDuration::from_millis(33)), StdDuration::from_millis(33));
+        // Normal spacing passes through.
+        assert_eq!(
+            rtp_duration(&mut prev, t0 + StdDuration::from_millis(40), StdDuration::from_millis(33)),
+            StdDuration::from_millis(40)
+        );
+        // Same stamp again: zero media time, reference unchanged.
+        assert_eq!(
+            rtp_duration(&mut prev, t0 + StdDuration::from_millis(40), StdDuration::from_millis(33)),
+            StdDuration::ZERO
+        );
+        // Non-monotonic stamp: zero, never backwards media time.
+        assert_eq!(
+            rtp_duration(&mut prev, t0 + StdDuration::from_millis(20), StdDuration::from_millis(33)),
+            StdDuration::ZERO
+        );
+        // Next real frame closes the gap exactly: 40+0+0+60 = 100.
+        assert_eq!(
+            rtp_duration(&mut prev, t0 + StdDuration::from_millis(100), StdDuration::from_millis(33)),
+            StdDuration::from_millis(60)
+        );
+        // Long gaps pass uncapped (capping would lose media time).
+        assert_eq!(
+            rtp_duration(&mut prev, t0 + StdDuration::from_secs(5), StdDuration::from_millis(33)),
+            StdDuration::from_millis(4900)
+        );
+    }
 
     #[test]
     fn pipeline_publishes_synthetic_frames_and_stops_cleanly() {
