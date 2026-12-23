@@ -128,6 +128,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     started").
   - egui: a watched tile that goes silent for 5 s clears back to
     "Waiting for video…" instead of freezing on its last frame.
+  - The staleness expiry false-fired on LIVE streams: mdns-sd never
+    re-emits `ServiceResolved` for an already-resolved service, so
+    every stream "exited" exactly 150 s after discovery (viewer
+    stopped, list cleared to "no streams found yet" every ~2.5
+    minutes). The browse thread now re-subscribes every 60 s: a fresh
+    browse re-resolves everything still alive from cache/network,
+    refreshing last-seen, while genuinely dead services stay silent
+    and expire.
+  - Sender media clock ran FASTER than wall time (+8–19 ms/s at
+    720p60, measured by the hub's media-clock watchdog), compressing
+    the receiver's PTS so frames were flushed/jumped. Two distortions
+    removed: non-positive capture deltas (AUs sharing one capture
+    stamp) were floored to 1 ms of media time each, and a stale
+    timestamp reference survived encoder recreation. Non-positive
+    deltas now contribute zero media time (the next real frame closes
+    the gap exactly), the reference resets when an encoder is
+    recreated, and long gaps pass uncapped (capping lost media time
+    permanently, growing receiver lag). Residual skew: ~+0.5 ms/s.
 - Viewer page dead on arrival ("connecting…" forever on phones): a
   stray extra `}` in the Phase 2 audio-stats edit made the whole
   viewer script a SyntaxError, so it never even opened the WebSocket.
