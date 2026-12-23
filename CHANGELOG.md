@@ -48,6 +48,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publisher now encodes even with zero browser viewers when
   multicast is active. Follow-ups: egui grid shell (3C), Android
   (3D), Windows/macOS capture (3B), iOS (3E).
+- Phase 3D (Android): native Kotlin shell over the Rust core
+  (`src/core_api.rs` + JNI bridge `src/android_jni.rs`, built to
+  `libstreamcast.so` with cargo-ndk). The app holds a
+  `WifiManager.MulticastLock`, discovers publishers via mDNS,
+  views multicast streams decoded by MediaCodec onto a
+  `TextureView` (a `SurfaceView` rendered pure black on MTK/MIUI
+  despite frames queuing at full rate; Opus is received but not
+  yet decoded), and can publish its own screen via
+  MediaProjection + MediaCodec encoder feeding access units into
+  the core (multicast + mDNS advertisement; a `mediaProjection`
+  foreground service satisfies the targetSdk-34 MediaProjection
+  rule, and CSD SPS/PPS is prepended to every keyframe so
+  late-joining receivers can decode). Both directions validated
+  on a Redmi 9A (Android 11, 32-bit build — hence arm64-v8a +
+  armeabi-v7a): desktop→phone viewing renders, and a phone
+  publish was discovered, received and decoded by the desktop
+  probe. Browser viewing of phone publishes needs the core
+  HTTP/WebRTC server surface — later. Desktop build
+  unchanged: libx264 moved behind its own `x264` feature and
+  libopus FFI is stubbed on Android, so the core builds without
+  either native library. See `android/README.md` for the build
+  (JDK 21 + SDK 35 + NDK 27 + cargo-ndk).
 
 ### Fixed
 
