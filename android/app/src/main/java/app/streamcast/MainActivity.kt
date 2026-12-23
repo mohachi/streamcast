@@ -296,6 +296,14 @@ class MainActivity : Activity() {
 
     private fun receiveLoop(name: String) {
         var audioCount = 0
+        // Receive-path counters (logged every ~5 s as RXSTAT) to
+        // localize frame loss: network/receiver vs decoder input.
+        var rxAu = 0L
+        var queued = 0L
+        var dropInput = 0L
+        var tooLarge = 0L
+        var outCount = 0L
+        var lastStatNs = System.nanoTime()
         while (receiving && running.get()) {
             val packed = core.nextUnit(500)
             if (packed == -1L) continue
@@ -304,6 +312,7 @@ class MainActivity : Activity() {
             val bytes = core.takeUnitBytes()
             when (type) {
                 1 -> {
+                    rxAu++
                     val codec = ensureDecoder(bytes) ?: continue
                     val base = firstRtpTs ?: rtpTs.also { firstRtpTs = it }
                     // Relative PTS starting at 0 (extractor-style):
@@ -318,11 +327,15 @@ class MainActivity : Activity() {
                                 val buf = codec.getInputBuffer(inputIndex)!!
                                 buf.clear()
                                 if (bytes.size > buf.capacity()) {
+                                    tooLarge++
                                     Log.w(TAG, "AU too large for decoder input: ${bytes.size} > ${buf.capacity()}")
                                 } else {
                                     buf.put(bytes)
                                     codec.queueInputBuffer(inputIndex, 0, bytes.size, ptsUs, 0)
+                                    queued++
                                 }
+                            } else {
+                                dropInput++
                             }
                         } catch (e: Exception) {
                             Log.w(TAG, "decoder queue failed: $e")
@@ -334,6 +347,7 @@ class MainActivity : Activity() {
                                     Log.i(TAG, "decoder output format: ${codec.outputFormat}")
                                 } else {
                                     codec.releaseOutputBuffer(outIdx, true)
+                                    outCount++
                                 }
                                 outIdx = codec.dequeueOutputBuffer(MediaCodec.BufferInfo(), 0)
                             }
@@ -347,6 +361,11 @@ class MainActivity : Activity() {
                         runOnUiThread { statusView.text = "viewing $name (audio not decoded yet in MVP)" }
                     }
                 }
+            }
+            val nowNs = System.nanoTime()
+            if (nowNs - lastStatNs > 5_000_000_000L) {
+                lastStatNs = nowNs
+                Log.i(TAG, "RXSTAT au=$rxAu queued=$queued dropInput=$dropInput tooLarge=$tooLarge out=$outCount audio=$audioCount")
             }
         }
         Log.i(TAG, "receive loop ended ($audioCount audio frames seen)")
