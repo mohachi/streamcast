@@ -18,6 +18,7 @@ import android.util.Log
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -40,6 +41,8 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "streamcast"
         private const val REQ_PROJECTION = 1001
+        /** Intent extra from the sticky notification's Stop action. */
+        const val EXTRA_STOP_PUBLISH = "app.streamcast.STOP_PUBLISH"
     }
 
     private lateinit var core: Core
@@ -55,6 +58,8 @@ class MainActivity : Activity() {
     @Volatile private var surface: Surface? = null
     @Volatile private var surfaceTexture: SurfaceTexture? = null
     @Volatile private var receiving = false
+    /** Instance id of the stream being viewed (null when idle). */
+    @Volatile private var viewingId: String? = null
     private var decoder: MediaCodec? = null
     private var decoderLock = Any()
     private var firstRtpTs: UInt? = null
@@ -101,6 +106,10 @@ class MainActivity : Activity() {
             )
             // No setBackgroundColor: TextureView rejects background
             // drawables (root layout behind it is already black).
+            // Hidden until a stream is being viewed (and hidden
+            // again on stream exit, so the last frame doesn't
+            // linger — the black root behind shows instead).
+            visibility = View.GONE
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                     this@MainActivity.surfaceTexture = st
@@ -129,6 +138,22 @@ class MainActivity : Activity() {
         setContentView(root)
 
         startDiscoveryLoop()
+        handleIntent(intent)
+    }
+
+    override fun onNewIntent(newIntent: Intent) {
+        super.onNewIntent(newIntent)
+        setIntent(newIntent)
+        handleIntent(newIntent)
+    }
+
+    /** Notification actions route here: Open just brings the app
+     *  forward (singleTop); Stop stops publishing cleanly. */
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_STOP_PUBLISH, false) == true && publishing) {
+            Log.i(TAG, "stop requested from notification")
+            stopPublish()
+        }
     }
 
     override fun onDestroy() {
@@ -177,8 +202,22 @@ class MainActivity : Activity() {
                     }
                     val removed = root.optJSONArray("removed")
                     if (removed != null) {
+                        val removedIds = ArrayList<String>()
                         for (i in 0 until removed.length()) {
-                            if (streams.remove(removed.optString(i)) != null) changed = true
+                            val rid = removed.optString(i)
+                            removedIds.add(rid)
+                            if (streams.remove(rid) != null) changed = true
+                        }
+                        // The stream on screen just exited: stop
+                        // receiving and blank the last frame instead
+                        // of leaving it frozen on the display.
+                        val vid = viewingId
+                        if (vid != null && removedIds.contains(vid)) {
+                            Log.i(TAG, "viewed stream $vid exited; stopping")
+                            runOnUiThread {
+                                stopReceiving()
+                                statusView.text = "stream ended"
+                            }
                         }
                     }
                     if (changed) {
@@ -226,13 +265,27 @@ class MainActivity : Activity() {
             return
         }
         receiving = true
+        viewingId = entry.id
         firstRtpTs = null
+        // Keep the screen on while watching (don't lock mid-stream);
+        // cleared in stopReceiving.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        textureView.visibility = View.VISIBLE
         Thread { receiveLoop(entry.name) }.apply { isDaemon = true }.start()
     }
 
     private fun stopReceiving() {
         receiving = false
+        viewingId = null
         core.stopReceive()
+        // Blank the display (hide the TextureView so its last
+        // frame isn't left on screen) and release the screen.
+        // runOnUiThread is safe from any thread (and runs inline
+        // when already on the UI thread).
+        runOnUiThread {
+            textureView.visibility = View.GONE
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         synchronized(decoderLock) {
             decoder?.let {
                 try { it.stop() } catch (_: Exception) {}
@@ -304,9 +357,34 @@ class MainActivity : Activity() {
         var tooLarge = 0L
         var outCount = 0L
         var lastStatNs = System.nanoTime()
+        // Drain decoded frames to the surface. Called after every
+        // queued AU — and on receive timeouts too: polling output
+        // only right after queueing meant a decoded frame waited
+        // for the NEXT AU's arrival before being rendered (up to
+        // seconds on a sparse/static stream).
+        fun drainOutput(codec: MediaCodec, firstTimeoutUs: Long) {
+            try {
+                var outIdx = codec.dequeueOutputBuffer(MediaCodec.BufferInfo(), firstTimeoutUs)
+                while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        Log.i(TAG, "decoder output format: ${codec.outputFormat}")
+                    } else {
+                        codec.releaseOutputBuffer(outIdx, true)
+                        outCount++
+                    }
+                    outIdx = codec.dequeueOutputBuffer(MediaCodec.BufferInfo(), 0)
+                }
+            } catch (_: Exception) {
+            }
+        }
         while (receiving && running.get()) {
             val packed = core.nextUnit(500)
-            if (packed == -1L) continue
+            if (packed == -1L) {
+                synchronized(decoderLock) {
+                    decoder?.let { drainOutput(it, 0) }
+                }
+                continue
+            }
             val type = (packed shr 32).toInt()
             val rtpTs = (packed and 0xFFFFFFFFL).toUInt()
             val bytes = core.takeUnitBytes()
@@ -340,19 +418,11 @@ class MainActivity : Activity() {
                         } catch (e: Exception) {
                             Log.w(TAG, "decoder queue failed: $e")
                         }
-                        try {
-                            var outIdx = codec.dequeueOutputBuffer(MediaCodec.BufferInfo(), 0)
-                            while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                                    Log.i(TAG, "decoder output format: ${codec.outputFormat}")
-                                } else {
-                                    codec.releaseOutputBuffer(outIdx, true)
-                                    outCount++
-                                }
-                                outIdx = codec.dequeueOutputBuffer(MediaCodec.BufferInfo(), 0)
-                            }
-                        } catch (_: Exception) {
-                        }
+                        // Short wait for this AU's decoded output
+                        // (decode usually lands within a few ms);
+                        // anything later is caught by the timeout
+                        // drain above.
+                        drainOutput(codec, 10_000)
                     }
                 }
                 2 -> {
