@@ -60,7 +60,7 @@ fn main() {
     let mut audio_frames = 0u64;
     let mut first_keyframe: Option<Vec<u8>> = None;
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
+    while start.elapsed() < Duration::from_secs(45) {
         let unit = match rt.block_on(async {
             tokio::time::timeout(Duration::from_millis(500), urx.recv()).await
         }) {
