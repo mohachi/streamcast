@@ -16,6 +16,7 @@ use crate::multicast::MulticastConfig;
 use crate::receiver::{spawn_receiver, ReceivedUnit};
 use crate::stats::Stats;
 use crate::webrtc_hub::WebrtcHub;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +34,11 @@ pub struct StreamcastCore {
     receiver_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     unit_rx: Mutex<Option<tokio::sync::mpsc::Receiver<ReceivedUnit>>>,
     pending_unit: Mutex<Option<ReceivedUnit>>,
+    /// Multi-stream sessions (egui grid shell): one receiver per
+    /// discovered instance id, pulled non-blockingly via
+    /// `poll_unit_for`. The single-session JNI API above is kept
+    /// for the Android shell.
+    sessions: Mutex<HashMap<String, ReceiveSession>>,
     discovery_rx: Mutex<Option<std::sync::mpsc::Receiver<DiscoveryEvent>>>,
     #[allow(dead_code)]
     browse_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -66,6 +72,7 @@ impl StreamcastCore {
             receiver_task: Mutex::new(None),
             unit_rx: Mutex::new(None),
             pending_unit: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
             discovery_rx: Mutex::new(None),
             browse_thread: Mutex::new(None),
             advertiser: Mutex::new(None),
@@ -216,6 +223,45 @@ impl StreamcastCore {
         Some(applied)
     }
 
+    /// Start (or restart) a named multi-stream receiver session.
+    pub fn start_receive_for(
+        &self,
+        id: &str,
+        group: Ipv4Addr,
+        port: u16,
+        interface: Ipv4Addr,
+    ) -> Result<(), String> {
+        self.stop_receive_for(id);
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        let task = spawn_receiver(self.runtime_handle(), group, port, interface, tx)?;
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), ReceiveSession { task, rx });
+        Ok(())
+    }
+
+    pub fn stop_receive_for(&self, id: &str) {
+        if let Some(mut s) = self.sessions.lock().unwrap().remove(id) {
+            s.task.abort();
+        }
+    }
+
+    pub fn is_receiving_for(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap().contains_key(id)
+    }
+
+    /// Non-blocking pull of one unit from a named session
+    /// (UI-thread friendly; call repeatedly per frame).
+    pub fn poll_unit_for(&self, id: &str) -> Option<ReceivedUnit> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.get_mut(id)?;
+        match s.rx.try_recv() {
+            Ok(unit) => Some(unit),
+            Err(_) => None,
+        }
+    }
+
     /// Take the payload bytes of the unit stashed by `next_unit`.
     pub fn take_pending_bytes(&self) -> Vec<u8> {
         match self.pending_unit.lock().unwrap().take() {
@@ -288,6 +334,11 @@ impl StreamcastCore {
     pub fn advertised_name(&self) -> String {
         discovery::advertised_name()
     }
+}
+
+struct ReceiveSession {
+    task: tokio::task::JoinHandle<()>,
+    rx: tokio::sync::mpsc::Receiver<ReceivedUnit>,
 }
 
 /// What `next_unit` delivered (payload fetched separately).
@@ -402,6 +453,21 @@ mod tests {
         assert_eq!(dur, Duration::from_millis(33));
         let dur2 = core.feed_duration(1_000_066);
         assert_eq!(dur2, Duration::from_millis(33));
+    }
+
+    #[test]
+    fn multi_receive_start_poll_stop() {
+        let core = StreamcastCore::new(false);
+        let cfg = MulticastConfig::alloc_random();
+        assert!(!core.is_receiving_for("peer-a"));
+        core.start_receive_for("peer-a", cfg.group, cfg.port, Ipv4Addr::UNSPECIFIED)
+            .expect("start_receive_for");
+        assert!(core.is_receiving_for("peer-a"));
+        // No traffic on this group: poll is a clean None.
+        assert!(core.poll_unit_for("peer-a").is_none());
+        assert!(core.poll_unit_for("unknown").is_none());
+        core.stop_receive_for("peer-a");
+        assert!(!core.is_receiving_for("peer-a"));
     }
 
     #[test]

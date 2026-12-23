@@ -306,6 +306,8 @@ pub struct WebrtcHub {
     >,
     #[cfg(feature = "multicast")]
     multicast_on: AtomicBool,
+    #[cfg(feature = "multicast")]
+    multicast_cfg: std::sync::Mutex<Option<crate::multicast::MulticastConfig>>,
     media_clock: std::sync::Mutex<MediaClock>,
     low_media_clock: std::sync::Mutex<MediaClock>,
     viewers: std::sync::Mutex<HashMap<u64, ViewerEntry>>,
@@ -367,6 +369,8 @@ impl WebrtcHub {
             multicast_rx: std::sync::Mutex::new(Some(multicast_rx)),
             #[cfg(feature = "multicast")]
             multicast_on: AtomicBool::new(false),
+            #[cfg(feature = "multicast")]
+            multicast_cfg: std::sync::Mutex::new(None),
             media_clock: std::sync::Mutex::new(MediaClock::default()),
             low_media_clock: std::sync::Mutex::new(MediaClock::default()),
             viewers: std::sync::Mutex::new(HashMap::new()),
@@ -392,6 +396,14 @@ impl WebrtcHub {
         self.multicast_on.load(Ordering::Relaxed)
     }
 
+    /// The group:port the multicast tap is spraying to, once
+    /// started (shells use this to synthesize a self-preview
+    /// tile without relying on same-process mDNS delivery).
+    #[cfg(feature = "multicast")]
+    pub fn multicast_cfg(&self) -> Option<crate::multicast::MulticastConfig> {
+        *self.multicast_cfg.lock().unwrap()
+    }
+
     /// Start spraying paced RTP packets to a multicast group.
     /// Takes the tap receiver exactly once; later calls are no-ops
     /// returning Err. Encoding continues even if opening the
@@ -411,6 +423,7 @@ impl WebrtcHub {
             .ok_or_else(|| "multicast already started".to_string())?;
         crate::multicast::spawn_sender(&self.handle, rx, cfg, interface)
             .map_err(|e| format!("multicast sender: {e}"))?;
+        *self.multicast_cfg.lock().unwrap() = Some(cfg);
         self.multicast_on.store(true, Ordering::Relaxed);
         tracing::info!(
             "multicast publishing to {}:{} (iface {})",
