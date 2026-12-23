@@ -39,6 +39,10 @@ class Core private constructor(private var ptr: Long) {
     fun startPublish(group: String, port: Int, iface: String): Boolean =
         nativeStartPublish(ptr, group, port, iface)
 
+    /** Sender started already? It runs once per process; reuse the
+     *  destination instead of starting it again. */
+    fun multicastActive(): Boolean = nativeMulticastActive(ptr)
+
     fun feedAu(data: ByteArray, tsMs: Long) = nativeFeedAu(ptr, data, tsMs)
     fun feedOpus(data: ByteArray, tsMs: Long) = nativeFeedOpus(ptr, data, tsMs)
 
@@ -75,6 +79,7 @@ class Core private constructor(private var ptr: Long) {
     private external fun nativeAdvertisedName(ptr: Long): String
     private external fun nativeAllocMulticast(ptr: Long): String
     private external fun nativeStartPublish(ptr: Long, group: String, port: Int, iface: String): Boolean
+    private external fun nativeMulticastActive(ptr: Long): Boolean
     private external fun nativeFeedAu(ptr: Long, data: ByteArray, tsMs: Long)
     private external fun nativeFeedOpus(ptr: Long, data: ByteArray, tsMs: Long)
     private external fun nativeAdvertise(

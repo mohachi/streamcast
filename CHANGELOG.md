@@ -121,7 +121,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     NEXT AU before being rendered), and the sticky publish
     notification is tappable with explicit **Open** and **Stop**
     actions (activity `singleTop` + `onNewIntent`; Stop routes to
-    `stopPublish`).
+    `stopPublish`). Republishing after a stop works again: the
+    core's multicast sender is one-shot per process, so the
+    allocated group:port is reused instead of re-starting it
+    (previously the second share failed with "multicast already
+    started").
   - egui: a watched tile that goes silent for 5 s clears back to
     "Waiting for video…" instead of freezing on its last frame.
 - Viewer page dead on arrival ("connecting…" forever on phones): a

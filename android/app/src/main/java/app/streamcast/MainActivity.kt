@@ -70,6 +70,11 @@ class MainActivity : Activity() {
     private var virtualDisplay: VirtualDisplay? = null
     private var encoder: MediaCodec? = null
     private var publishThread: Thread? = null
+    // The core's multicast sender can only be started once per
+    // process (it owns a one-shot tap receiver), so the group:port is
+    // kept and reused across publish/stop cycles; a second
+    // startPublish would otherwise throw "multicast already started".
+    private var publishDest: String? = null
 
     private data class StreamEntry(val id: String, val name: String, val group: String, val port: Int)
 
@@ -494,12 +499,18 @@ class MainActivity : Activity() {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, inputSurface, null, null
             )
 
-            val dest = core.allocMulticast()
+            val iface = core.lanIp()
+            val dest = when {
+                core.multicastActive() && publishDest != null -> publishDest!!
+                else -> core.allocMulticast().also { publishDest = it }
+            }
             val parts = dest.split(":")
             val group = parts[0]
             val port = parts[1].toInt()
-            val iface = core.lanIp()
-            if (!core.startPublish(group, port, iface)) {
+            // Start the sender only the first time in this process;
+            // afterwards it keeps running and feeds on the next
+            // publish session (idle while not publishing).
+            if (!core.multicastActive() && !core.startPublish(group, port, iface)) {
                 throw IllegalStateException("core multicast start failed")
             }
             core.advertise(core.advertisedName(), group, port, "", iface)

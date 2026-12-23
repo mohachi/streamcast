@@ -208,6 +208,21 @@ pub extern "system" fn Java_app_streamcast_Core_nativeStopAdvertise<'local>(
     core_from(ptr).stop_advertise();
 }
 
+/// Whether the multicast sender is already running (it can only be
+/// started once per core; shells reuse the destination afterwards).
+#[no_mangle]
+pub extern "system" fn Java_app_streamcast_Core_nativeMulticastActive<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject,
+    ptr: jlong,
+) -> jboolean {
+    if core_from(ptr).multicast_active() {
+        1
+    } else {
+        0
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeStartDiscovery<'local>(
     _env: JNIEnv<'local>,
