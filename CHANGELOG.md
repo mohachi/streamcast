@@ -70,6 +70,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   libopus FFI is stubbed on Android, so the core builds without
   either native library. See `android/README.md` for the build
   (JDK 21 + SDK 35 + NDK 27 + cargo-ndk).
+- Phase 3C (desktop egui shell): the Iced host is replaced by an
+  egui/eframe window (wgpu backend — the glow backend triggers
+  Hyprland's "Application Not Responding" ping-timeout dialog
+  when the window's workspace is left). The left panel shares
+  this screen (preset/source/audio/encoder/cursor, browser join
+  URL with a Copy button, live stats); the main area is a grid
+  of LAN tiles discovered via mDNS — press Watch on any stream
+  to view it right there at low latency, decoded by per-tile
+  ffmpeg workers into normalized 640x360 textures. A synthesized
+  "You" tile previews your own publication (same-process mDNS
+  browse doesn't deliver our own advertisement, so it is built
+  from the hub's multicast config). Remote audio is counted per
+  tile but not played back yet. `StreamcastCore` gained
+  multi-session receive (`start_receive_for` / `poll_unit_for`)
+  alongside the single-session JNI API.
 
 ### Fixed
 
