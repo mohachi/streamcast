@@ -163,10 +163,19 @@ impl Advertiser {
 /// How long a discovered stream may go without a (re-)resolve
 /// before we synthesize a removal for it. Graceful exits arrive
 /// promptly as goodbye records; this only covers crashes/kills
-/// that never withdraw. Must exceed the SRV/host record refresh
-/// cycle (120 s TTL, refreshed at ~80%) so a live publisher that
-/// is merely re-resolving is never falsely expired.
+/// that never withdraw.
+///
+/// Crucially, mdns-sd does NOT re-emit `ServiceResolved` for a live
+/// service on its own, so the browser is re-subscribed every
+/// [`REFRESH_EVERY`] (a fresh browse re-resolves everything still
+/// alive from the cache/network). Without that refresh the expiry
+/// fired on healthy streams at exactly resolve+`STALE_AFTER` and
+/// viewers "stopped" every ~2.5 minutes. `STALE_AFTER` must stay
+/// well above `REFRESH_EVERY` (two missed refreshes before expiry).
 pub const STALE_AFTER: Duration = Duration::from_secs(150);
+
+/// Browser re-subscription period (see [`STALE_AFTER`]).
+pub const REFRESH_EVERY: Duration = Duration::from_secs(60);
 
 /// Maps mDNS fullnames to TXT instance ids and tracks last-seen
 /// times. Shells key streams by instance id, but `ServiceRemoved`
@@ -218,8 +227,9 @@ impl DiscoveryTracker {
 }
 
 /// Browse for publishers on a background thread, forwarding parsed
-/// events into the returned std channel. The thread owns a daemon
-/// handle clone; dropping the channel ends browsing.
+/// events into the returned std channel. The thread owns the daemon
+/// (it re-subscribes periodically to refresh liveness); dropping the
+/// channel ends browsing.
 pub fn browse() -> Result<
     (
         std::sync::mpsc::Receiver<DiscoveryEvent>,
@@ -235,13 +245,30 @@ pub fn browse() -> Result<
     let handle = std::thread::Builder::new()
         .name("mdns-browse".into())
         .spawn(move || {
+            let mut events = events;
             let mut tracker = DiscoveryTracker::default();
+            let mut last_refresh = Instant::now();
             loop {
-                // 1 s tick even with no mDNS traffic, so staleness
-                // expiry runs for crashed publishers too.
+                // 1 s tick even with no mDNS traffic, so the refresh
+                // and staleness expiry run for crashed publishers too.
                 let ev = match events.recv_timeout(Duration::from_secs(1)) {
                     Ok(ev) => ev,
                     Err(mdns_sd::RecvTimeoutError::Timeout) => {
+                        // Re-subscribe periodically: a fresh browse
+                        // re-resolves everything still alive (cached
+                        // records or fresh answers), refreshing
+                        // last-seen; dead services stay silent.
+                        if last_refresh.elapsed() >= REFRESH_EVERY {
+                            match daemon.browse(SERVICE_TYPE) {
+                                Ok(fresh) => {
+                                    events = fresh;
+                                    last_refresh = Instant::now();
+                                }
+                                Err(e) => {
+                                    tracing::debug!("mDNS re-browse failed: {e}");
+                                }
+                            }
+                        }
                         for id in tracker.expire(Instant::now(), STALE_AFTER) {
                             tracing::debug!("mDNS stream {id} stale (no re-resolve); expiring");
                             if tx.send(DiscoveryEvent::Removed(id)).is_err() {
