@@ -1,0 +1,156 @@
+name: Release
+
+# Tag-driven: pushing v<semver> builds the Linux tarball + Android APK
+# and publishes them on a GitHub Release. Linux ships as a tarball only
+# (binary + .desktop entry + hicolor icons) — no .deb.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Stamp Cargo.toml's package version from the tag (v1.2.3 -> 1.2.3).
+      - name: Stamp version from tag
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          sed -i "0,/^version = \".*\"/s//version = \"$V\"/" Cargo.toml
+          grep "^version" Cargo.toml | head -1
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx264-dev libpipewire-0.3-dev libdbus-1-dev \
+            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --bin streamcast
+
+      - name: Package tarball
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          PKG="streamcast-$V-linux-x86_64"
+          mkdir -p "$PKG/share/applications" "$PKG/share/icons"
+          cp target/release/streamcast "$PKG/"
+          cp assets/streamcast.desktop "$PKG/share/applications/"
+          cp -r assets/hicolor "$PKG/share/icons/"
+          cp LICENSE "$PKG/"
+          tar czf "$PKG.tar.gz" "$PKG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamcast-linux-x86_64.tar.gz
+          path: streamcast-*-linux-x86_64.tar.gz
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: versionCode = commit count (monotonic along the branch).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Stamp version from tag
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          VC=$(git rev-list --count HEAD)
+          sed -i "s/versionCode = .*/versionCode = $VC/" android/app/build.gradle.kts
+          sed -i "s/versionName = \".*\"/versionName = \"$V\"/" android/app/build.gradle.kts
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK packages (NDK 27)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973"
+
+      - name: Install Rust (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Build native libraries
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+        run: >-
+          cargo ndk -t arm64-v8a -t armeabi-v7a
+          -o android/app/src/main/jniLibs
+          build --lib --release --no-default-features --features android
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # Debug-signed on purpose for pre-releases: installable with zero
+      # keystore setup. Switch to a secrets-backed release signing for 1.0.0.
+      - name: Build APK
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Rename APK
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "streamcast-$V.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamcast-android.apk
+          path: streamcast-*.apk
+
+  github-release:
+    name: GitHub Release
+    needs: [linux, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # Prefer the version's own CHANGELOG section; fall back to Unreleased.
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          if grep -q "^## \[$V\]" CHANGELOG.md; then SECTION="$V"; else SECTION="Unreleased"; fi
+          awk -v s="## [$SECTION]" '$0==s{f=1;next} /^## \[/{if(f)exit} f' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+
+      - name: Checksums
+        working-directory: artifacts
+        run: |
+          sha256sum * > SHA256SUMS
+          ls -l
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          files: artifacts/*

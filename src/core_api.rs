@@ -242,7 +242,7 @@ impl StreamcastCore {
     }
 
     pub fn stop_receive_for(&self, id: &str) {
-        if let Some(mut s) = self.sessions.lock().unwrap().remove(id) {
+        if let Some(s) = self.sessions.lock().unwrap().remove(id) {
             s.task.abort();
         }
     }

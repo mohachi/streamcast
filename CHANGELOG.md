@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (vector foreground + background color) with legacy mipmap
   fallbacks.
 
+- CI/CD (GitHub Actions): pushes/PRs run fmt (enforced), clippy
+  (warn-only), the full test suite + release build, and an Android
+  job (NDK 27 + cargo-ndk → APK). Tagging `v*` publishes a GitHub
+  Release with a Linux **tarball** (binary + desktop entry + icons;
+  no .deb), a debug-signed APK, `SHA256SUMS`, and notes extracted
+  from this changelog.
+
 - Android fullscreen viewer: a **Fullscreen** button plays the stream
   alone in landscape with the system bars hidden; tapping the video
   toggles the overlay controls, back exits fullscreen first, and the
