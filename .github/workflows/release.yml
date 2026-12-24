@@ -140,7 +140,7 @@ jobs:
         run: |
           V="${GITHUB_REF_NAME#v}"
           if grep -q "^## \[$V\]" CHANGELOG.md; then SECTION="$V"; else SECTION="Unreleased"; fi
-          awk -v s="## [$SECTION]" '$0==s{f=1;next} /^## \[/{if(f)exit} f' CHANGELOG.md > release-notes.md
+          awk -v s="## [$SECTION]" 'index($0,s)==1{f=1;next} /^## \[/{if(f)exit} f' CHANGELOG.md > release-notes.md
           test -s release-notes.md
 
       - name: Checksums

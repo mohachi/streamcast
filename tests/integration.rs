@@ -670,8 +670,7 @@ async fn hub_multicast_loopback_delivers_access_units() {
 
     // Software-encode a few synthetic frames and publish them the
     // same way the pipeline does (no WebRTC viewers attached).
-    let (mut enc, note) =
-        make_video_encoder(EncoderKind::Software, 320, 240, 320, 240, 30, 500, false);
+    let (enc, note) = make_video_encoder(EncoderKind::Software, 320, 240, 320, 240, 30, 500, false);
     let mut enc = enc.expect("software encoder");
     let _ = note;
     let t0 = Instant::now();
