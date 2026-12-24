@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- App icon (`assets/streamcast.svg`): brand-blue tile with a white
+  screen/play glyph and broadcast arcs. The egui shell embeds the
+  512 px PNG as its window icon; Linux installs get a hicolor set
+  plus `streamcast.desktop`; Android gets an adaptive launcher icon
+  (vector foreground + background color) with legacy mipmap
+  fallbacks.
+
 - Android fullscreen viewer: a **Fullscreen** button plays the stream
   alone in landscape with the system bars hidden; tapping the video
   toggles the overlay controls, back exits fullscreen first, and the
