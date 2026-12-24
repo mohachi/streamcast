@@ -18,9 +18,11 @@ use crate::audio::{FRAME_SAMPLES, SAMPLE_RATE};
 use crate::stats::Stats;
 use rtc::interceptor::Registry;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
+use rtc::peer_connection::configuration::media_engine::{
+    MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS,
+};
+use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use rtc::rtp::packetizer::Packetizer;
 use rtc::rtp::Packet;
@@ -147,10 +149,22 @@ pub fn h264_codec() -> RTCRtpCodec {
         sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
             .to_owned(),
         rtcp_feedback: vec![
-            RTCPFeedback { typ: "nack".to_owned(), parameter: String::new() },
-            RTCPFeedback { typ: "nack".to_owned(), parameter: "pli".to_owned() },
-            RTCPFeedback { typ: "ccm".to_owned(), parameter: "fir".to_owned() },
-            RTCPFeedback { typ: "goog-remb".to_owned(), parameter: String::new() },
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "pli".to_owned(),
+            },
+            RTCPFeedback {
+                typ: "ccm".to_owned(),
+                parameter: "fir".to_owned(),
+            },
+            RTCPFeedback {
+                typ: "goog-remb".to_owned(),
+                parameter: String::new(),
+            },
         ],
     }
 }
@@ -301,9 +315,7 @@ pub struct WebrtcHub {
     /// Multicast tap queue (paced packets → LAN multicast sender
     /// task). The receiver half is taken once by `start_multicast`.
     #[cfg(feature = "multicast")]
-    multicast_rx: std::sync::Mutex<
-        Option<tokio::sync::mpsc::Receiver<Arc<Packet>>>,
-    >,
+    multicast_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Arc<Packet>>>>,
     #[cfg(feature = "multicast")]
     multicast_on: AtomicBool,
     #[cfg(feature = "multicast")]
@@ -324,12 +336,24 @@ impl WebrtcHub {
         audio_enabled: bool,
     ) -> Result<Arc<Self>, String> {
         let runtime = default_runtime().ok_or("webrtc: no runtime feature available")?;
-        let packetizer =
-            std::sync::Mutex::new(make_packetizer(&h264_codec(), H264_PAYLOAD_TYPE, PUBLISHER_SSRC, 90000)?);
-        let low_packetizer =
-            std::sync::Mutex::new(make_packetizer(&h264_codec(), H264_PAYLOAD_TYPE, PUBLISHER_SSRC, 90000)?);
-        let audio_packetizer =
-            std::sync::Mutex::new(make_packetizer(&opus_codec(), OPUS_PAYLOAD_TYPE, PUBLISHER_SSRC, SAMPLE_RATE)?);
+        let packetizer = std::sync::Mutex::new(make_packetizer(
+            &h264_codec(),
+            H264_PAYLOAD_TYPE,
+            PUBLISHER_SSRC,
+            90000,
+        )?);
+        let low_packetizer = std::sync::Mutex::new(make_packetizer(
+            &h264_codec(),
+            H264_PAYLOAD_TYPE,
+            PUBLISHER_SSRC,
+            90000,
+        )?);
+        let audio_packetizer = std::sync::Mutex::new(make_packetizer(
+            &opus_codec(),
+            OPUS_PAYLOAD_TYPE,
+            PUBLISHER_SSRC,
+            SAMPLE_RATE,
+        )?);
         let (packets, _) = broadcast::channel(PACKET_BROADCAST_CAPACITY);
         let (low_packets, _) = broadcast::channel(PACKET_BROADCAST_CAPACITY);
         let (audio_packets, _) = broadcast::channel(PACKET_BROADCAST_CAPACITY);
@@ -349,9 +373,19 @@ impl WebrtcHub {
         let (paced_tx, paced_rx) = tokio::sync::mpsc::channel(PACER_QUEUE);
         handle.spawn(pacer_loop(paced_rx, packets.clone(), "video-hi", hi_tap));
         let (low_paced_tx, low_paced_rx) = tokio::sync::mpsc::channel(PACER_QUEUE);
-        handle.spawn(pacer_loop(low_paced_rx, low_packets.clone(), "video-lo", None));
+        handle.spawn(pacer_loop(
+            low_paced_rx,
+            low_packets.clone(),
+            "video-lo",
+            None,
+        ));
         let (audio_paced_tx, audio_paced_rx) = tokio::sync::mpsc::channel(PACER_QUEUE);
-        handle.spawn(pacer_loop(audio_paced_rx, audio_packets.clone(), "audio", audio_tap));
+        handle.spawn(pacer_loop(
+            audio_paced_rx,
+            audio_packets.clone(),
+            "audio",
+            audio_tap,
+        ));
         Ok(Arc::new(Self {
             handle,
             runtime,
@@ -479,15 +513,18 @@ impl WebrtcHub {
         #[cfg(not(feature = "multicast"))]
         let no_consumers = self.packets.receiver_count() == 0;
         #[cfg(feature = "multicast")]
-        let no_consumers =
-            self.packets.receiver_count() == 0 && !self.multicast_active();
+        let no_consumers = self.packets.receiver_count() == 0 && !self.multicast_active();
         if annexb.is_empty() || no_consumers {
             return;
         }
         let samples = (duration.as_secs_f64() * 90000.0).max(1.0) as u32;
         let packets = {
             let mut pk = self.packetizer.lock().unwrap();
-            match pk.packetize(timestamp, &axum::body::Bytes::copy_from_slice(annexb), samples) {
+            match pk.packetize(
+                timestamp,
+                &axum::body::Bytes::copy_from_slice(annexb),
+                samples,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::debug!("h264 packetize failed: {e}");
@@ -516,7 +553,11 @@ impl WebrtcHub {
         let samples = (duration.as_secs_f64() * 90000.0).max(1.0) as u32;
         let packets = {
             let mut pk = self.low_packetizer.lock().unwrap();
-            match pk.packetize(timestamp, &axum::body::Bytes::copy_from_slice(annexb), samples) {
+            match pk.packetize(
+                timestamp,
+                &axum::body::Bytes::copy_from_slice(annexb),
+                samples,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::debug!("h264 low packetize failed: {e}");
@@ -530,7 +571,11 @@ impl WebrtcHub {
             .record(duration, Instant::now(), "video-lo");
         for mut pkt in packets {
             pkt.header.payload_type = H264_PAYLOAD_TYPE;
-            if self.low_paced_tx.try_send((Arc::new(pkt), timestamp)).is_err() {
+            if self
+                .low_paced_tx
+                .try_send((Arc::new(pkt), timestamp))
+                .is_err()
+            {
                 tracing::debug!("h264 low pacer queue full/closed: packet dropped");
             }
         }
@@ -544,8 +589,7 @@ impl WebrtcHub {
         #[cfg(not(feature = "multicast"))]
         let no_consumers = self.audio_packets.receiver_count() == 0;
         #[cfg(feature = "multicast")]
-        let no_consumers =
-            self.audio_packets.receiver_count() == 0 && !self.multicast_active();
+        let no_consumers = self.audio_packets.receiver_count() == 0 && !self.multicast_active();
         if opus.is_empty() || no_consumers {
             return;
         }
@@ -565,7 +609,11 @@ impl WebrtcHub {
         };
         for mut pkt in packets {
             pkt.header.payload_type = OPUS_PAYLOAD_TYPE;
-            if self.audio_paced_tx.try_send((Arc::new(pkt), timestamp)).is_err() {
+            if self
+                .audio_paced_tx
+                .try_send((Arc::new(pkt), timestamp))
+                .is_err()
+            {
                 tracing::debug!("opus pacer queue full/closed: packet dropped");
             }
         }
@@ -617,11 +665,14 @@ impl WebrtcHub {
                 )
                 .map_err(|e| format!("register opus codec: {e}"))?;
         }
-        let registry =
-            register_default_interceptors(Registry::new(), &mut engine).map_err(|e| format!("interceptors: {e}"))?;
+        let registry = register_default_interceptors(Registry::new(), &mut engine)
+            .map_err(|e| format!("interceptors: {e}"))?;
 
         let (gather_tx, mut gather_rx) = channel::<()>(1);
-        let handler = Arc::new(ViewerHandler { gather_tx, keyframe_requested: Arc::clone(&self.keyframe_requested) });
+        let handler = Arc::new(ViewerHandler {
+            gather_tx,
+            keyframe_requested: Arc::clone(&self.keyframe_requested),
+        });
         let config = RTCConfigurationBuilder::new().build();
 
         let pc: Arc<dyn PeerConnection> = Arc::new(
@@ -690,7 +741,10 @@ impl WebrtcHub {
         pc.set_remote_description(offer)
             .await
             .map_err(|e| format!("set remote: {e}"))?;
-        let answer = pc.create_answer(None).await.map_err(|e| format!("create answer: {e}"))?;
+        let answer = pc
+            .create_answer(None)
+            .await
+            .map_err(|e| format!("create answer: {e}"))?;
         pc.set_local_description(answer)
             .await
             .map_err(|e| format!("set local: {e}"))?;
@@ -731,7 +785,11 @@ impl WebrtcHub {
             tasks.push(self.handle.spawn(async move {
                 loop {
                     let low = fwd_quality.load(Ordering::Relaxed) < LOW_TIER_MAX_QUALITY;
-                    let res = if low { low_rx.recv().await } else { rx.recv().await };
+                    let res = if low {
+                        low_rx.recv().await
+                    } else {
+                        rx.recv().await
+                    };
                     match res {
                         Ok(pkt) => {
                             let mut p = (*pkt).clone();
@@ -870,7 +928,10 @@ mod tests {
     fn pacer_lead_clamps_between_min_and_max() {
         assert_eq!(pacer_lead(Duration::ZERO), PACER_MIN_LEAD);
         assert_eq!(pacer_lead(Duration::from_millis(10)), PACER_MIN_LEAD);
-        assert_eq!(pacer_lead(Duration::from_millis(40)), Duration::from_millis(70));
+        assert_eq!(
+            pacer_lead(Duration::from_millis(40)),
+            Duration::from_millis(70)
+        );
         assert_eq!(pacer_lead(Duration::from_secs(5)), PACER_MAX_LEAD);
     }
 

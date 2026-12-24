@@ -18,7 +18,11 @@ pub struct FpsMeter {
 
 impl FpsMeter {
     pub fn new(window: Duration, max_samples: usize) -> Self {
-        Self { times: VecDeque::new(), window, max_samples }
+        Self {
+            times: VecDeque::new(),
+            window,
+            max_samples,
+        }
     }
     pub fn record_at(&mut self, t: Instant) {
         self.times.push_back(t);
@@ -76,7 +80,11 @@ pub struct LatencyEma {
 
 impl Default for LatencyEma {
     fn default() -> Self {
-        Self { encode_ms: 0.0, age_ms: 0.0, samples: 0 }
+        Self {
+            encode_ms: 0.0,
+            age_ms: 0.0,
+            samples: 0,
+        }
     }
 }
 
@@ -166,7 +174,8 @@ impl Stats {
     }
     pub fn record_encoded(&self, bytes: usize) {
         self.frames_encoded.fetch_add(1, Ordering::Relaxed);
-        self.bytes_encoded.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.bytes_encoded
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         self.meter.lock().unwrap().record();
     }
     pub fn record_latency(&self, encode: Duration, frame_age: Duration) {
@@ -374,7 +383,11 @@ mod tests {
         for _ in 0..30 {
             ema.record(Duration::from_millis(20), Duration::from_millis(25));
         }
-        assert!(ema.encode_ms < 30.0 && ema.encode_ms > 19.0, "{}", ema.encode_ms);
+        assert!(
+            ema.encode_ms < 30.0 && ema.encode_ms > 19.0,
+            "{}",
+            ema.encode_ms
+        );
         assert_eq!(ema.samples, 31);
     }
 

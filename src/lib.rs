@@ -5,10 +5,24 @@
 //! `runtime` wire capture to the embedded web server. The Iced GUI lives
 //! in the binary (`main.rs` + `gui.rs`, feature `gui`).
 
+#[cfg(feature = "android")]
+pub mod android_jni;
+#[cfg(feature = "webrtc")]
+pub mod audio;
 pub mod config;
+#[cfg(all(feature = "multicast", feature = "webrtc"))]
+pub mod core_api;
+#[cfg(feature = "multicast")]
+pub mod discovery;
 pub mod encode;
+#[cfg(feature = "webrtc")]
+pub mod h264;
+#[cfg(feature = "multicast")]
+pub mod multicast;
 pub mod net;
 pub mod pipeline;
+#[cfg(all(feature = "multicast", feature = "webrtc"))]
+pub mod receiver;
 pub mod runtime;
 pub mod server;
 pub mod signaling;
@@ -18,18 +32,4 @@ pub mod viewer;
 #[cfg(feature = "capture-wayland")]
 pub mod wayland;
 #[cfg(feature = "webrtc")]
-pub mod audio;
-#[cfg(feature = "webrtc")]
-pub mod h264;
-#[cfg(feature = "webrtc")]
 pub mod webrtc_hub;
-#[cfg(feature = "multicast")]
-pub mod discovery;
-#[cfg(feature = "multicast")]
-pub mod multicast;
-#[cfg(all(feature = "multicast", feature = "webrtc"))]
-pub mod receiver;
-#[cfg(all(feature = "multicast", feature = "webrtc"))]
-pub mod core_api;
-#[cfg(feature = "android")]
-pub mod android_jni;

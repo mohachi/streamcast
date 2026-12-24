@@ -27,7 +27,11 @@ pub struct PipelineOpts {
 
 impl Default for PipelineOpts {
     fn default() -> Self {
-        Self { show_cursor: true, audio: AudioMode::Off, encoder: EncoderKind::Auto }
+        Self {
+            show_cursor: true,
+            audio: AudioMode::Off,
+            encoder: EncoderKind::Auto,
+        }
     }
 }
 
@@ -651,15 +655,16 @@ pub fn spawn_pipeline(
 
     // Best-effort: learn about a source fallback (e.g. no display) so the
     // GUI/headless log can tell the user what they are looking at.
-    let fallback_note = note_rx
-        .recv_timeout(Duration::from_secs(2))
-        .ok()
-        .flatten();
+    let fallback_note = note_rx.recv_timeout(Duration::from_secs(2)).ok().flatten();
     if let Some(n) = &fallback_note {
         tracing::warn!("{n}");
     }
 
-    PipelineHandle { stop, _join: Some(join), fallback_note }
+    PipelineHandle {
+        stop,
+        _join: Some(join),
+        fallback_note,
+    }
 }
 
 /// Headless runner: pipeline + HTTP/WS server until Ctrl-C.
@@ -692,7 +697,11 @@ pub async fn run_headless(
 
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     let local = listener.local_addr()?;
-    println!("streamcast live at {url}  (bind {local}, preset {}, source {})", preset.name, source_kind.label());
+    println!(
+        "streamcast live at {url}  (bind {local}, preset {}, source {})",
+        preset.name,
+        source_kind.label()
+    );
     println!("Ctrl-C to stop.");
 
     axum::serve(listener, crate::server::build_router(state))
@@ -717,30 +726,53 @@ mod tests {
         let t0 = Instant::now();
         let mut prev = None;
         // First AU uses the fallback.
-        assert_eq!(rtp_duration(&mut prev, t0, StdDuration::from_millis(33)), StdDuration::from_millis(33));
+        assert_eq!(
+            rtp_duration(&mut prev, t0, StdDuration::from_millis(33)),
+            StdDuration::from_millis(33)
+        );
         // Normal spacing passes through.
         assert_eq!(
-            rtp_duration(&mut prev, t0 + StdDuration::from_millis(40), StdDuration::from_millis(33)),
+            rtp_duration(
+                &mut prev,
+                t0 + StdDuration::from_millis(40),
+                StdDuration::from_millis(33)
+            ),
             StdDuration::from_millis(40)
         );
         // Same stamp again: zero media time, reference unchanged.
         assert_eq!(
-            rtp_duration(&mut prev, t0 + StdDuration::from_millis(40), StdDuration::from_millis(33)),
+            rtp_duration(
+                &mut prev,
+                t0 + StdDuration::from_millis(40),
+                StdDuration::from_millis(33)
+            ),
             StdDuration::ZERO
         );
         // Non-monotonic stamp: zero, never backwards media time.
         assert_eq!(
-            rtp_duration(&mut prev, t0 + StdDuration::from_millis(20), StdDuration::from_millis(33)),
+            rtp_duration(
+                &mut prev,
+                t0 + StdDuration::from_millis(20),
+                StdDuration::from_millis(33)
+            ),
             StdDuration::ZERO
         );
         // Next real frame closes the gap exactly: 40+0+0+60 = 100.
         assert_eq!(
-            rtp_duration(&mut prev, t0 + StdDuration::from_millis(100), StdDuration::from_millis(33)),
+            rtp_duration(
+                &mut prev,
+                t0 + StdDuration::from_millis(100),
+                StdDuration::from_millis(33)
+            ),
             StdDuration::from_millis(60)
         );
         // Long gaps pass uncapped (capping would lose media time).
         assert_eq!(
-            rtp_duration(&mut prev, t0 + StdDuration::from_secs(5), StdDuration::from_millis(33)),
+            rtp_duration(
+                &mut prev,
+                t0 + StdDuration::from_secs(5),
+                StdDuration::from_millis(33)
+            ),
             StdDuration::from_millis(4900)
         );
     }
@@ -758,14 +790,23 @@ mod tests {
         // JPEG encoding is skipped unless an MJPEG viewer is counted
         // (the server does this per socket; the test subscribes raw).
         state.inc_mjpeg_viewers();
-        let handle = spawn_pipeline(state, PRESETS[3], SourceKind::Synthetic, PipelineOpts::default());
+        let handle = spawn_pipeline(
+            state,
+            PRESETS[3],
+            SourceKind::Synthetic,
+            PipelineOpts::default(),
+        );
         assert!(handle.fallback_note.is_none());
 
         // 720p30 synthetic: a frame should arrive well within 2 s.
         match rx.blocking_recv_timeout(StdDuration::from_secs(2)) {
             Ok(bytes) => {
                 assert_eq!(&bytes[0..2], &[0xFF, 0xD8], "published frame must be JPEG");
-                assert!(bytes.len() > 1000, "pattern frame suspiciously small: {}B", bytes.len());
+                assert!(
+                    bytes.len() > 1000,
+                    "pattern frame suspiciously small: {}B",
+                    bytes.len()
+                );
             }
             Err(e) => panic!("no frame from pipeline within 2s: {e}"),
         }
@@ -773,7 +814,10 @@ mod tests {
         drop(handle); // detach: must return immediately, thread stops async
         let deadline = Instant::now() + StdDuration::from_secs(3);
         while stats.snapshot().running {
-            assert!(Instant::now() < deadline, "pipeline thread did not stop within 3s of drop");
+            assert!(
+                Instant::now() < deadline,
+                "pipeline thread did not stop within 3s of drop"
+            );
             std::thread::sleep(StdDuration::from_millis(20));
         }
     }

@@ -14,8 +14,8 @@
 
 use crate::pipeline::Frame;
 use crate::source::FrameSource;
-use ashpd::desktop::Session;
 use ashpd::desktop::screencast::Screencast;
+use ashpd::desktop::Session;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -31,7 +31,10 @@ pub struct PxMap {
 /// Map a negotiated SPA video format to a pixel conversion, if supported.
 pub fn px_map_for(format_raw: u32) -> Option<PxMap> {
     use pipewire::spa::param::video::VideoFormat as VF;
-    let m = |swap_rb: bool, force_opaque: bool| PxMap { swap_rb, force_opaque };
+    let m = |swap_rb: bool, force_opaque: bool| PxMap {
+        swap_rb,
+        force_opaque,
+    };
     if format_raw == VF::BGRA.as_raw() {
         Some(m(true, false))
     } else if format_raw == VF::BGRx.as_raw() {
@@ -200,9 +203,8 @@ impl WaylandSource {
             .name("pipewire-capture".into())
             .spawn(move || pw_thread_main(fd, node_id, thread_slot, thread_stop, ptr_tx))
             .map_err(|e| format!("spawn pipewire thread: {e}"))?;
-        let loop_ptr = ptr_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or(0) as *mut pipewire::sys::pw_main_loop;
+        let loop_ptr = ptr_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(0)
+            as *mut pipewire::sys::pw_main_loop;
 
         Ok(Self {
             slot,
@@ -286,7 +288,9 @@ async fn setup_portal(
     cancel: Arc<AtomicBool>,
     show_cursor: bool,
 ) -> Result<(OwnedFd, u32, Session<Screencast>), String> {
-    let proxy = Screencast::new().await.map_err(|e| format!("no ScreenCast portal: {e}"))?;
+    let proxy = Screencast::new()
+        .await
+        .map_err(|e| format!("no ScreenCast portal: {e}"))?;
     let session = proxy
         .create_session(Default::default())
         .await
@@ -306,8 +310,8 @@ async fn setup_rest(
     cancel: &AtomicBool,
     show_cursor: bool,
 ) -> Result<(OwnedFd, u32), String> {
-    use ashpd::desktop::PersistMode;
     use ashpd::desktop::screencast::{CursorMode, SelectSourcesOptions, SourceType};
+    use ashpd::desktop::PersistMode;
 
     // Phase 2 cursor toggle: EMBEDDED draws the cursor into frames,
     // HIDDEN excludes it entirely. (METADATA would ship cursor
@@ -386,8 +390,8 @@ fn pw_run(
     ptr_tx: std::sync::mpsc::Sender<usize>,
 ) -> Result<(), String> {
     use pipewire as pw;
-    use pw::spa;
     use pw::properties::properties;
+    use pw::spa;
 
     pw::init();
 
@@ -568,9 +572,18 @@ fn pw_run(
             Choice,
             Range,
             Rectangle,
-            (pw::spa::utils::Rectangle { width: 320, height: 240 }),
-            (pw::spa::utils::Rectangle { width: 1, height: 1 }),
-            (pw::spa::utils::Rectangle { width: 8192, height: 8192 })
+            (pw::spa::utils::Rectangle {
+                width: 320,
+                height: 240
+            }),
+            (pw::spa::utils::Rectangle {
+                width: 1,
+                height: 1
+            }),
+            (pw::spa::utils::Rectangle {
+                width: 8192,
+                height: 8192
+            })
         ),
         pw::spa::pod::property!(
             pw::spa::param::format::FormatProperties::VideoFramerate,
@@ -614,7 +627,10 @@ fn pw_run(
         }
     });
     _timer
-        .update_timer(Some(Duration::from_millis(150)), Some(Duration::from_millis(150)))
+        .update_timer(
+            Some(Duration::from_millis(150)),
+            Some(Duration::from_millis(150)),
+        )
         .into_result()
         .map_err(|e| format!("arm stop timer: {e:?}"))?;
 
@@ -628,7 +644,10 @@ mod tests {
     use super::*;
 
     fn map(swap: bool, opaque: bool) -> PxMap {
-        PxMap { swap_rb: swap, force_opaque: opaque }
+        PxMap {
+            swap_rb: swap,
+            force_opaque: opaque,
+        }
     }
 
     #[test]
@@ -675,7 +694,8 @@ mod tests {
     #[test]
     fn swizzle_rejects_short_buffers() {
         assert!(swizzle_to_rgba(&[1, 2, 3], 2, 2, 8, map(true, false)).is_none());
-        assert!(swizzle_to_rgba(&[0u8; 64], 2, 2, 4, map(true, false)).is_none()); // stride < w*4
+        assert!(swizzle_to_rgba(&[0u8; 64], 2, 2, 4, map(true, false)).is_none());
+        // stride < w*4
     }
 
     #[test]

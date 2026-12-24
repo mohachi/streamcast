@@ -15,12 +15,18 @@ pub enum ClientMsg {
     Ping,
     /// Viewer prefers a JPEG quality (100 = best, bigger frames).
     /// Honoured loosely today; per-viewer quality lands with WebRTC.
-    SetQuality { quality: u8 },
+    SetQuality {
+        quality: u8,
+    },
     /// Viewer gives up on WebRTC and wants MJPEG frames again.
     FallbackMjpeg,
     // --- Phase 1 (WebRTC via str0m): reserved, parsed today. ---
-    WebrtcOffer { sdp: String },
-    WebrtcAnswer { sdp: String },
+    WebrtcOffer {
+        sdp: String,
+    },
+    WebrtcAnswer {
+        sdp: String,
+    },
     IceCandidate {
         candidate: String,
         /// SDP mid of the m-line this candidate belongs to ("0" video,
@@ -63,10 +69,16 @@ pub enum ServerMsg {
         audio_packets: u64,
     },
     Pong,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     // --- Phase 1 (WebRTC via str0m): reserved. ---
-    WebrtcAnswer { sdp: String },
-    WebrtcIceCandidate { candidate: String },
+    WebrtcAnswer {
+        sdp: String,
+    },
+    WebrtcIceCandidate {
+        candidate: String,
+    },
 }
 
 #[cfg(test)]
@@ -80,9 +92,17 @@ mod tests {
             ClientMsg::Ping,
             ClientMsg::SetQuality { quality: 80 },
             ClientMsg::FallbackMjpeg,
-            ClientMsg::WebrtcOffer { sdp: "v=0\r\n...".into() },
-            ClientMsg::WebrtcAnswer { sdp: "v=0\r\n...".into() },
-            ClientMsg::IceCandidate { candidate: "candidate:1 1 udp".into(), sdp_mid: Some("1".into()), sdp_mline_index: Some(1) },
+            ClientMsg::WebrtcOffer {
+                sdp: "v=0\r\n...".into(),
+            },
+            ClientMsg::WebrtcAnswer {
+                sdp: "v=0\r\n...".into(),
+            },
+            ClientMsg::IceCandidate {
+                candidate: "candidate:1 1 udp".into(),
+                sdp_mid: Some("1".into()),
+                sdp_mline_index: Some(1),
+            },
         ];
         for c in cases {
             let j = serde_json::to_string(&c).unwrap();
@@ -94,17 +114,29 @@ mod tests {
     #[test]
     fn server_msgs_roundtrip_with_tags() {
         let m = ServerMsg::Hello {
-            viewers: 2, width: 1280, height: 720, fps: 30,
-            transport: "mjpeg-ws".into(), webrtc_ready: false, audio_ready: true,
+            viewers: 2,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            transport: "mjpeg-ws".into(),
+            webrtc_ready: false,
+            audio_ready: true,
         };
         let j = serde_json::to_string(&m).unwrap();
         assert!(j.contains("\"type\":\"hello\""), "{j}");
         assert_eq!(serde_json::from_str::<ServerMsg>(&j).unwrap(), m);
 
         let s = ServerMsg::Stats {
-            viewers: 1, fps: 29.7, width: 1280, height: 720,
-            bitrate_kbps: 2500, frames_dropped: 3, uptime_secs: 42,
-            encode_ms: 12.5, frame_age_ms: 40.0, audio_packets: 1234,
+            viewers: 1,
+            fps: 29.7,
+            width: 1280,
+            height: 720,
+            bitrate_kbps: 2500,
+            frames_dropped: 3,
+            uptime_secs: 42,
+            encode_ms: 12.5,
+            frame_age_ms: 40.0,
+            audio_packets: 1234,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<ServerMsg>(&j).unwrap(), s);
@@ -120,12 +152,15 @@ mod tests {
     #[test]
     fn ice_candidate_without_mid_omits_optional_fields() {
         let m = ClientMsg::IceCandidate {
-            candidate: "candidate:1".into(), sdp_mid: None, sdp_mline_index: None,
+            candidate: "candidate:1".into(),
+            sdp_mid: None,
+            sdp_mline_index: None,
         };
         let j = serde_json::to_string(&m).unwrap();
         assert_eq!(j, r#"{"type":"ice_candidate","candidate":"candidate:1"}"#);
         // And the legacy wire form (no mid fields) still parses.
-        let back: ClientMsg = serde_json::from_str(r#"{"type":"ice_candidate","candidate":"candidate:1"}"#).unwrap();
+        let back: ClientMsg =
+            serde_json::from_str(r#"{"type":"ice_candidate","candidate":"candidate:1"}"#).unwrap();
         assert_eq!(back, m);
     }
 

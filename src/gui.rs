@@ -11,13 +11,6 @@
 //! 640x360 rgb24 frames out on stdout — separate writer/reader
 //! threads so a full pipe can never deadlock the viewer).
 
-use streamcast::config::{AudioMode, EncoderKind, Preset, Settings, SourceKind, PRESETS, SETTINGS_PATH};
-use streamcast::core_api::StreamcastCore;
-use streamcast::discovery::{self, DiscoveredStream};
-use streamcast::receiver::ReceivedUnit;
-use streamcast::runtime::{spawn_pipeline, PipelineHandle, PipelineOpts};
-use streamcast::server::{build_router, AppState};
-use streamcast::stats::{Stats, StatsSnapshot};
 use eframe::egui::{self, ColorImage, TextureHandle};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
@@ -25,6 +18,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use streamcast::config::{
+    AudioMode, EncoderKind, Preset, Settings, SourceKind, PRESETS, SETTINGS_PATH,
+};
+use streamcast::core_api::StreamcastCore;
+use streamcast::discovery::{self, DiscoveredStream};
+use streamcast::receiver::ReceivedUnit;
+use streamcast::runtime::{spawn_pipeline, PipelineHandle, PipelineOpts};
+use streamcast::server::{build_router, AppState};
+use streamcast::stats::{Stats, StatsSnapshot};
 
 /// Normalized viewer frame size (ffmpeg scale+pad target).
 const TILE_W: usize = 640;
@@ -80,9 +82,17 @@ pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
         ),
         format!(
             "Encoder: {}{}",
-            if s.encoder_label.is_empty() { "(starting…)" } else { &s.encoder_label },
+            if s.encoder_label.is_empty() {
+                "(starting…)"
+            } else {
+                &s.encoder_label
+            },
             if s.audio_enabled {
-                format!(" · Audio: {} packets ({} KB)", s.audio_packets, s.audio_bytes / 1024)
+                format!(
+                    " · Audio: {} packets ({} KB)",
+                    s.audio_packets,
+                    s.audio_bytes / 1024
+                )
             } else {
                 " · Audio: off".to_string()
             }
@@ -113,7 +123,12 @@ struct TileWorker {
 }
 
 impl TileWorker {
-    fn spawn(core: Arc<StreamcastCore>, id: &str, group: Ipv4Addr, port: u16) -> Result<Self, String> {
+    fn spawn(
+        core: Arc<StreamcastCore>,
+        id: &str,
+        group: Ipv4Addr,
+        port: u16,
+    ) -> Result<Self, String> {
         core.start_receive_for(id, group, port, StreamcastCore::lan_ip())?;
         let mut child = Command::new("ffmpeg")
             .args([
@@ -412,7 +427,11 @@ fn combo(ui: &mut egui::Ui, salt: &str, selected: &str) -> egui::ComboBox {
 /// One nearby-stream row. Returns true when the row was clicked.
 fn stream_row(ui: &mut egui::Ui, tile: &Tile, selected: bool) -> bool {
     let watching = tile.worker.is_some();
-    let fill = if selected { RAISED } else { egui::Color32::TRANSPARENT };
+    let fill = if selected {
+        RAISED
+    } else {
+        egui::Color32::TRANSPARENT
+    };
     let stroke = if selected {
         egui::Stroke::new(1.0_f32, LINE)
     } else {
@@ -443,18 +462,15 @@ fn stream_row(ui: &mut egui::Ui, tile: &Tile, selected: bool) -> bool {
                         .truncate(),
                     );
                 });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if watching {
-                            live_text(ui);
-                        } else if tile.is_self {
-                            chip(ui, "You", ACCENT, ACCENT_SOFT);
-                        } else {
-                            ui.label(egui::RichText::new("›").color(MUTED).size(16.0));
-                        }
-                    },
-                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if watching {
+                        live_text(ui);
+                    } else if tile.is_self {
+                        chip(ui, "You", ACCENT, ACCENT_SOFT);
+                    } else {
+                        ui.label(egui::RichText::new("›").color(MUTED).size(16.0));
+                    }
+                });
             });
         })
         .response;
@@ -901,7 +917,10 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&self.join_url).monospace().small().color(MUTED),
+                                    egui::RichText::new(&self.join_url)
+                                        .monospace()
+                                        .small()
+                                        .color(MUTED),
                                 )
                                 .truncate(),
                             );
@@ -911,16 +930,18 @@ impl App {
                         });
                     }
                     if let Some(snap) = self.stats.as_ref().map(|s| s.snapshot()) {
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new("Stream stats").small(),
-                        )
-                        .show(ui, |ui| {
-                            for line in stats_summary(&snap) {
-                                ui.label(egui::RichText::new(line).small().color(MUTED));
-                            }
-                        });
+                        egui::CollapsingHeader::new(egui::RichText::new("Stream stats").small())
+                            .show(ui, |ui| {
+                                for line in stats_summary(&snap) {
+                                    ui.label(egui::RichText::new(line).small().color(MUTED));
+                                }
+                            });
                     } else {
-                        ui.label(egui::RichText::new("Starting pipeline…").small().color(MUTED));
+                        ui.label(
+                            egui::RichText::new("Starting pipeline…")
+                                .small()
+                                .color(MUTED),
+                        );
                     }
                     ui.add_space(4.0);
                     if action_button(ui, "■  Stop sharing", LIVE_SOFT, LIVE, width).clicked() {
@@ -935,8 +956,16 @@ impl App {
                     });
                     field_label(ui, "Source");
                     combo(ui, "source", self.source.label()).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.source, SourceKind::Synthetic, "synthetic (test pattern)");
-                        ui.selectable_value(&mut self.source, SourceKind::Screen, "screen (real display)");
+                        ui.selectable_value(
+                            &mut self.source,
+                            SourceKind::Synthetic,
+                            "synthetic (test pattern)",
+                        );
+                        ui.selectable_value(
+                            &mut self.source,
+                            SourceKind::Screen,
+                            "screen (real display)",
+                        );
                     });
                     field_label(ui, "Audio");
                     combo(ui, "audio", self.audio.label()).show_ui(ui, |ui| {
@@ -955,7 +984,10 @@ impl App {
                         }
                     });
                     ui.add_space(2.0);
-                    ui.checkbox(&mut self.show_cursor, egui::RichText::new("Show mouse cursor").small());
+                    ui.checkbox(
+                        &mut self.show_cursor,
+                        egui::RichText::new("Show mouse cursor").small(),
+                    );
                     ui.add_space(4.0);
                     if action_button(ui, "▶  Go live", ACCENT, WHITE, width).clicked() {
                         self.start_streaming();
@@ -970,7 +1002,11 @@ impl App {
                 }
                 if let Some(note) = &self.note {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(note.clone()).color(egui::Color32::from_rgb(255, 200, 90)).small());
+                    ui.label(
+                        egui::RichText::new(note.clone())
+                            .color(egui::Color32::from_rgb(255, 200, 90))
+                            .small(),
+                    );
                 }
                 if let Some(err) = &self.error {
                     ui.add_space(4.0);
@@ -981,7 +1017,12 @@ impl App {
 
     fn stream_list(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("NEARBY STREAMS").color(MUTED).small().strong());
+            ui.label(
+                egui::RichText::new("NEARBY STREAMS")
+                    .color(MUTED)
+                    .small()
+                    .strong(),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 chip(ui, &self.tiles.len().to_string(), MUTED, RAISED);
             });
@@ -1126,11 +1167,9 @@ impl App {
                     stop = true;
                 }
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{fps:.0} fps · {au} frames · {opus} audio"
-                    ))
-                    .small()
-                    .color(MUTED),
+                    egui::RichText::new(format!("{fps:.0} fps · {au} frames · {opus} audio"))
+                        .small()
+                        .color(MUTED),
                 );
             } else {
                 if action_button(ui, "▶  Watch", ACCENT, WHITE, 110.0).clicked() {
@@ -1344,10 +1383,16 @@ mod tests {
     fn fit_16_9_letterboxes_both_ways() {
         // Wide box: height-limited.
         let s = fit_16_9(egui::vec2(1000.0, 360.0));
-        assert!((s.x - 640.0).abs() < 0.01 && (s.y - 360.0).abs() < 0.01, "{s:?}");
+        assert!(
+            (s.x - 640.0).abs() < 0.01 && (s.y - 360.0).abs() < 0.01,
+            "{s:?}"
+        );
         // Tall box: width-limited.
         let s = fit_16_9(egui::vec2(640.0, 1000.0));
-        assert!((s.x - 640.0).abs() < 0.01 && (s.y - 360.0).abs() < 0.01, "{s:?}");
+        assert!(
+            (s.x - 640.0).abs() < 0.01 && (s.y - 360.0).abs() < 0.01,
+            "{s:?}"
+        );
     }
 
     #[test]

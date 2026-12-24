@@ -112,14 +112,22 @@ fn main() -> anyhow::Result<()> {
         || args.fps.is_some()
         || args.bitrate_kbps.is_some();
     let preset = if has_custom && args.headless {
-        let p = Preset::custom(&base_preset, args.width, args.height, args.fps, args.bitrate_kbps);
+        let p = Preset::custom(
+            &base_preset,
+            args.width,
+            args.height,
+            args.fps,
+            args.bitrate_kbps,
+        );
         p.validate()?;
         p
     } else {
         base_preset
     };
     if has_custom && !args.headless {
-        tracing::warn!("--width/--height/--fps/--bitrate-kbps apply in headless mode only; ignoring in GUI");
+        tracing::warn!(
+            "--width/--height/--fps/--bitrate-kbps apply in headless mode only; ignoring in GUI"
+        );
     }
 
     let opts = PipelineOpts {

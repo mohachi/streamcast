@@ -63,12 +63,15 @@ impl AppState {
     }
 
     pub fn inc_mjpeg_viewers(&self) {
-        self.mjpeg_viewers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.mjpeg_viewers
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn dec_mjpeg_viewers(&self) {
         // Saturating: a missed pairing must not wrap to a huge count
         // (that would just re-enable JPEG encoding, the safe side).
-        let mut cur = self.mjpeg_viewers.load(std::sync::atomic::Ordering::Relaxed);
+        let mut cur = self
+            .mjpeg_viewers
+            .load(std::sync::atomic::Ordering::Relaxed);
         while cur > 0 {
             match self.mjpeg_viewers.compare_exchange_weak(
                 cur,
@@ -82,7 +85,8 @@ impl AppState {
         }
     }
     pub fn mjpeg_viewer_count(&self) -> usize {
-        self.mjpeg_viewers.load(std::sync::atomic::Ordering::Relaxed)
+        self.mjpeg_viewers
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(feature = "webrtc")]
@@ -105,7 +109,10 @@ impl AppState {
     pub fn audio_ready(&self) -> bool {
         #[cfg(feature = "webrtc")]
         {
-            self.webrtc.as_ref().map(|h| h.is_audio_enabled()).unwrap_or(false)
+            self.webrtc
+                .as_ref()
+                .map(|h| h.is_audio_enabled())
+                .unwrap_or(false)
         }
         #[cfg(not(feature = "webrtc"))]
         {
@@ -412,7 +419,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         hub.remove_viewer(viewer_id).await;
     }
     state.stats.viewer_disconnected();
-    tracing::debug!("viewer disconnected ({} remain)", state.stats.snapshot().viewers);
+    tracing::debug!(
+        "viewer disconnected ({} remain)",
+        state.stats.snapshot().viewers
+    );
 }
 
 #[cfg(test)]
@@ -431,7 +441,12 @@ mod tests {
 
     #[test]
     fn hub_publish_reaches_subscriber() {
-        let state = AppState::new(Arc::new(Stats::new()), crate::config::PRESETS[3], None, "http://127.0.0.1:8080".into());
+        let state = AppState::new(
+            Arc::new(Stats::new()),
+            crate::config::PRESETS[3],
+            None,
+            "http://127.0.0.1:8080".into(),
+        );
         let mut rx = state.tx.subscribe();
         assert_eq!(state.publish(vec![1, 2, 3]), 1);
         let got = rx.try_recv().expect("frame");
@@ -441,7 +456,12 @@ mod tests {
 
     #[test]
     fn raw_hub_publish_reaches_subscriber() {
-        let state = AppState::new(Arc::new(Stats::new()), crate::config::PRESETS[3], None, "http://127.0.0.1:8080".into());
+        let state = AppState::new(
+            Arc::new(Stats::new()),
+            crate::config::PRESETS[3],
+            None,
+            "http://127.0.0.1:8080".into(),
+        );
         let mut rx = state.raw_tx.subscribe();
         let frame = Arc::new(crate::pipeline::Frame::solid(64, 48, [1, 2, 3, 255]));
         assert_eq!(state.publish_frame(Arc::clone(&frame)), 1);
@@ -451,7 +471,12 @@ mod tests {
 
     #[test]
     fn hub_lagging_subscriber_drops_not_buffers() {
-        let state = AppState::new(Arc::new(Stats::new()), crate::config::PRESETS[3], None, "http://127.0.0.1:8080".into());
+        let state = AppState::new(
+            Arc::new(Stats::new()),
+            crate::config::PRESETS[3],
+            None,
+            "http://127.0.0.1:8080".into(),
+        );
         let mut rx = state.tx.subscribe();
         // Overflow the tiny hub buffer without reading.
         for i in 0..(HUB_CAPACITY + 3) {

@@ -16,7 +16,9 @@ impl SourceKind {
         match s.to_ascii_lowercase().as_str() {
             "synthetic" | "test" | "pattern" => Ok(Self::Synthetic),
             "screen" | "scrap" | "wayland" | "real" => Ok(Self::Screen),
-            other => Err(ConfigError::BadValue(format!("unknown source '{other}' (want synthetic|screen)"))),
+            other => Err(ConfigError::BadValue(format!(
+                "unknown source '{other}' (want synthetic|screen)"
+            ))),
         }
     }
     pub fn label(&self) -> &'static str {
@@ -132,10 +134,38 @@ pub struct Preset {
 }
 
 pub const PRESETS: &[Preset] = &[
-    Preset { name: "1080p60", width: 1920, height: 1080, fps: 60, bitrate_kbps: 8000, jpeg_quality: 72 },
-    Preset { name: "1080p30", width: 1920, height: 1080, fps: 30, bitrate_kbps: 4500, jpeg_quality: 75 },
-    Preset { name: "720p60", width: 1280, height: 720, fps: 60, bitrate_kbps: 4000, jpeg_quality: 72 },
-    Preset { name: "720p30", width: 1280, height: 720, fps: 30, bitrate_kbps: 2500, jpeg_quality: 75 },
+    Preset {
+        name: "1080p60",
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_kbps: 8000,
+        jpeg_quality: 72,
+    },
+    Preset {
+        name: "1080p30",
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        bitrate_kbps: 4500,
+        jpeg_quality: 75,
+    },
+    Preset {
+        name: "720p60",
+        width: 1280,
+        height: 720,
+        fps: 60,
+        bitrate_kbps: 4000,
+        jpeg_quality: 72,
+    },
+    Preset {
+        name: "720p30",
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrate_kbps: 2500,
+        jpeg_quality: 75,
+    },
 ];
 
 impl Preset {
@@ -300,7 +330,9 @@ impl std::error::Error for ConfigError {}
 impl Settings {
     pub fn validate(&self) -> Result<&'static Preset, ConfigError> {
         if self.port == 0 {
-            return Err(ConfigError::BadValue("port 0 invalid (would pick ephemeral; set e.g. 8080)".into()));
+            return Err(ConfigError::BadValue(
+                "port 0 invalid (would pick ephemeral; set e.g. 8080)".into(),
+            ));
         }
         if self.bind.trim().is_empty() {
             return Err(ConfigError::BadValue("bind address empty".into()));
@@ -309,7 +341,11 @@ impl Settings {
             ConfigError::BadValue(format!(
                 "unknown preset '{}' (want one of: {})",
                 self.preset,
-                PRESETS.iter().map(|p| p.name).collect::<Vec<_>>().join(", ")
+                PRESETS
+                    .iter()
+                    .map(|p| p.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
         })?;
         preset.validate()?;
@@ -330,17 +366,45 @@ mod tests {
 
     #[test]
     fn even_dimensions_enforced() {
-        let bad = Preset { width: 1279, ..PRESETS[3] };
+        let bad = Preset {
+            width: 1279,
+            ..PRESETS[3]
+        };
         assert!(bad.validate().is_err());
     }
 
     #[test]
     fn fps_and_bitrate_ranges_enforced() {
-        assert!(Preset { fps: 0, ..PRESETS[0] }.validate().is_err());
-        assert!(Preset { fps: 241, ..PRESETS[0] }.validate().is_err());
-        assert!(Preset { bitrate_kbps: 50, ..PRESETS[0] }.validate().is_err());
-        assert!(Preset { jpeg_quality: 0, ..PRESETS[0] }.validate().is_err());
-        assert!(Preset { jpeg_quality: 101, ..PRESETS[0] }.validate().is_err());
+        assert!(Preset {
+            fps: 0,
+            ..PRESETS[0]
+        }
+        .validate()
+        .is_err());
+        assert!(Preset {
+            fps: 241,
+            ..PRESETS[0]
+        }
+        .validate()
+        .is_err());
+        assert!(Preset {
+            bitrate_kbps: 50,
+            ..PRESETS[0]
+        }
+        .validate()
+        .is_err());
+        assert!(Preset {
+            jpeg_quality: 0,
+            ..PRESETS[0]
+        }
+        .validate()
+        .is_err());
+        assert!(Preset {
+            jpeg_quality: 101,
+            ..PRESETS[0]
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
@@ -357,13 +421,26 @@ mod tests {
 
     #[test]
     fn port_zero_and_unknown_preset_rejected() {
-        assert!(Settings { port: 0, ..Default::default() }.validate().is_err());
-        assert!(Settings { preset: "nope".into(), ..Default::default() }.validate().is_err());
+        assert!(Settings {
+            port: 0,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Settings {
+            preset: "nope".into(),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]
     fn source_parse_roundtrip_and_garbage() {
-        assert_eq!(SourceKind::parse("Synthetic").unwrap(), SourceKind::Synthetic);
+        assert_eq!(
+            SourceKind::parse("Synthetic").unwrap(),
+            SourceKind::Synthetic
+        );
         assert_eq!(SourceKind::parse("screen").unwrap(), SourceKind::Screen);
         assert!(SourceKind::parse("webcam").is_err());
         for k in [SourceKind::Synthetic, SourceKind::Screen] {
@@ -407,8 +484,14 @@ mod tests {
     #[test]
     fn custom_preset_overrides_and_validates() {
         let p = Preset::custom(&PRESETS[3], Some(1600), Some(900), Some(60), Some(6000));
-        assert_eq!((p.width, p.height, p.fps, p.bitrate_kbps), (1600, 900, 60, 6000));
-        assert_eq!(p.jpeg_quality, PRESETS[3].jpeg_quality, "quality inherited from base");
+        assert_eq!(
+            (p.width, p.height, p.fps, p.bitrate_kbps),
+            (1600, 900, 60, 6000)
+        );
+        assert_eq!(
+            p.jpeg_quality, PRESETS[3].jpeg_quality,
+            "quality inherited from base"
+        );
         p.validate().expect("custom preset must validate");
         // Partial override keeps the rest of the base.
         let q = Preset::custom(&PRESETS[3], None, None, Some(24), None);
@@ -421,7 +504,10 @@ mod tests {
     #[test]
     fn settings_file_roundtrip_and_missing_file_defaults() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("streamcast-settings-test-{}.toml", std::process::id()));
+        let path = dir.join(format!(
+            "streamcast-settings-test-{}.toml",
+            std::process::id()
+        ));
         let path = path.to_str().unwrap().to_string();
         let _ = std::fs::remove_file(&path);
 
@@ -451,7 +537,10 @@ mod tests {
 
     #[test]
     fn settings_toml_roundtrip() {
-        let s = Settings { pin: Some("1234".into()), ..Default::default() };
+        let s = Settings {
+            pin: Some("1234".into()),
+            ..Default::default()
+        };
         // Serde roundtrip proves the fields are (de)serializable; real
         // TOML file persistence lands in Phase 2.
         let wire = serde_json::to_string(&s).unwrap();

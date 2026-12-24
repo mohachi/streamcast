@@ -26,7 +26,9 @@ fn fail(env: &mut JNIEnv, msg: &str) {
 }
 
 fn jstring_to_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
-    env.get_string(s).ok().and_then(|js| js.to_str().ok().map(|s| s.to_owned()))
+    env.get_string(s)
+        .ok()
+        .and_then(|js| js.to_str().ok().map(|s| s.to_owned()))
 }
 
 fn bytes_in(env: &JNIEnv, arr: &JByteArray) -> Vec<u8> {
@@ -189,7 +191,11 @@ pub extern "system" fn Java_app_streamcast_Core_nativeAdvertise<'local>(
         group: g,
         port: port as u16,
     };
-    let url = if url_s.is_empty() { None } else { Some(url_s.as_str()) };
+    let url = if url_s.is_empty() {
+        None
+    } else {
+        Some(url_s.as_str())
+    };
     match core.advertise(&name_s, cfg, url, ip_s) {
         Ok(()) => 1,
         Err(e) => {
@@ -294,12 +300,8 @@ pub extern "system" fn Java_app_streamcast_Core_nativeNextUnit<'local>(
     timeout_ms: jlong,
 ) -> jlong {
     match core_from(ptr).next_unit(timeout_ms) {
-        Some(AppliedUnit::Video { rtp_timestamp }) => {
-            (1i64 << 32) | rtp_timestamp as i64
-        }
-        Some(AppliedUnit::Audio { rtp_timestamp }) => {
-            (2i64 << 32) | rtp_timestamp as i64
-        }
+        Some(AppliedUnit::Video { rtp_timestamp }) => (1i64 << 32) | rtp_timestamp as i64,
+        Some(AppliedUnit::Audio { rtp_timestamp }) => (2i64 << 32) | rtp_timestamp as i64,
         None => -1,
     }
 }

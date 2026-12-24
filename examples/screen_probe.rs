@@ -28,12 +28,20 @@ fn main() {
     for cycle in 1..=2 {
         println!("=== cycle {cycle}: creating source (pick a monitor in the dialog) ===");
         let t0 = Instant::now();
-        let (mut src, note) = make_source(SourceKind::Screen, 1280, 720, std::sync::Arc::new(AtomicBool::new(false)), true);
+        let (mut src, note) = make_source(
+            SourceKind::Screen,
+            1280,
+            720,
+            std::sync::Arc::new(AtomicBool::new(false)),
+            true,
+        );
         println!(
             "cycle {cycle}: source={} created in {:?}{}",
             src.label(),
             t0.elapsed(),
-            note.as_ref().map(|n| format!(" [note: {n}]")).unwrap_or_default()
+            note.as_ref()
+                .map(|n| format!(" [note: {n}]"))
+                .unwrap_or_default()
         );
 
         let start = Instant::now();
@@ -45,8 +53,15 @@ fn main() {
                     got += 1;
                     if got == 1 {
                         first_mean = Some(mean_luminance(&f));
-                        println!("cycle {cycle}: frame1 {}x{} mean={:.1}", f.width, f.height, first_mean.unwrap());
-                        if let Some(img) = image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone()) {
+                        println!(
+                            "cycle {cycle}: frame1 {}x{} mean={:.1}",
+                            f.width,
+                            f.height,
+                            first_mean.unwrap()
+                        );
+                        if let Some(img) =
+                            image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone())
+                        {
                             let path = format!("/tmp/opencode/screen-probe-{cycle}.png");
                             match image::DynamicImage::ImageRgba8(img).save(&path) {
                                 Ok(()) => println!("cycle {cycle}: saved {path}"),
@@ -66,7 +81,10 @@ fn main() {
 
         let t0 = Instant::now();
         drop(src);
-        println!("cycle {cycle}: source dropped in {:?} (should be < ~2s, not hang)", t0.elapsed());
+        println!(
+            "cycle {cycle}: source dropped in {:?} (should be < ~2s, not hang)",
+            t0.elapsed()
+        );
     }
     println!("OK: two create/capture/drop cycles completed");
 }

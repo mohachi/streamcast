@@ -34,7 +34,10 @@ impl From<image::ImageError> for EncodeError {
 pub fn resize_to_fit(frame: &Frame, box_w: u32, box_h: u32) -> Frame {
     let (tw, th) = scaled_dims(frame.width, frame.height, box_w, box_h);
     if tw == frame.width && th == frame.height {
-        return Frame { captured_at: frame.captured_at, ..frame.clone() };
+        return Frame {
+            captured_at: frame.captured_at,
+            ..frame.clone()
+        };
     }
     let img = DynamicImage::ImageRgba8(
         image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
@@ -63,7 +66,12 @@ pub fn jpeg_encode(frame: &Frame, quality: u8) -> Result<Vec<u8>, EncodeError> {
 }
 
 /// Full encode step used by the pipeline: resize + JPEG.
-pub fn encode_frame(frame: &Frame, box_w: u32, box_h: u32, quality: u8) -> Result<Vec<u8>, EncodeError> {
+pub fn encode_frame(
+    frame: &Frame,
+    box_w: u32,
+    box_h: u32,
+    quality: u8,
+) -> Result<Vec<u8>, EncodeError> {
     let resized = resize_to_fit(frame, box_w, box_h);
     jpeg_encode(&resized, quality)
 }
@@ -93,7 +101,12 @@ mod tests {
         let f = s.frame_at(1234);
         let lo = jpeg_encode(&f, 10).unwrap();
         let hi = jpeg_encode(&f, 95).unwrap();
-        assert!(hi.len() > lo.len(), "q95 ({}B) should exceed q10 ({}B)", hi.len(), lo.len());
+        assert!(
+            hi.len() > lo.len(),
+            "q95 ({}B) should exceed q10 ({}B)",
+            hi.len(),
+            lo.len()
+        );
     }
 
     #[test]

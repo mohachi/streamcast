@@ -105,19 +105,30 @@ mod tests {
     fn link_local_only_as_last_resort() {
         let got = pick_lan_ip(&[v4(169, 254, 1, 2)]).unwrap();
         assert_eq!(got, v4(169, 254, 1, 2));
-        let better = pick_lan_ip(&[v4(169, 254, 1, 2), "fe80::1".parse().unwrap(), v4(10, 0, 0, 5)]).unwrap();
+        let better = pick_lan_ip(&[
+            v4(169, 254, 1, 2),
+            "fe80::1".parse().unwrap(),
+            v4(10, 0, 0, 5),
+        ])
+        .unwrap();
         assert_eq!(better, v4(10, 0, 0, 5));
     }
 
     #[test]
     fn cgnat_and_172_private_ranges() {
         // 172.16/12 is private; 172.32 is public.
-        assert_eq!(pick_lan_ip(&[v4(172, 32, 0, 1), v4(172, 20, 0, 1)]).unwrap(), v4(172, 20, 0, 1));
+        assert_eq!(
+            pick_lan_ip(&[v4(172, 32, 0, 1), v4(172, 20, 0, 1)]).unwrap(),
+            v4(172, 20, 0, 1)
+        );
     }
 
     #[test]
     fn join_url_v4_and_v6() {
-        assert_eq!(join_url(v4(192, 168, 0, 9), 8080), "http://192.168.0.9:8080");
+        assert_eq!(
+            join_url(v4(192, 168, 0, 9), 8080),
+            "http://192.168.0.9:8080"
+        );
         assert_eq!(
             join_url("2001:db8::1".parse().unwrap(), 9000),
             "http://[2001:db8::1]:9000"

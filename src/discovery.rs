@@ -108,16 +108,12 @@ impl Advertiser {
         webrtc_url: Option<&str>,
         lan_ip: Ipv4Addr,
     ) -> Result<Self, String> {
-        let daemon =
-            ServiceDaemon::new().map_err(|e| format!("mDNS daemon init failed: {e}"))?;
+        let daemon = ServiceDaemon::new().map_err(|e| format!("mDNS daemon init failed: {e}"))?;
         let host_name = format!("{}.local.", host_label());
         let mut txt: HashMap<String, String> = HashMap::new();
         txt.insert("id".into(), instance_id().to_string());
         txt.insert("name".into(), name.to_string());
-        txt.insert(
-            "mcast".into(),
-            format!("{multicast_ip}:{multicast_port}"),
-        );
+        txt.insert("mcast".into(), format!("{multicast_ip}:{multicast_port}"));
         txt.insert("v".into(), "1".into());
         if let Some(url) = webrtc_url {
             txt.insert("webrtc".into(), url.to_string());
@@ -146,10 +142,7 @@ impl Advertiser {
         match self.daemon.unregister(&self.fullname) {
             Ok(status) => {
                 let done = status.recv_timeout(Duration::from_secs(2));
-                tracing::debug!(
-                    "mDNS advertisement withdrawn ({}, {done:?})",
-                    self.fullname
-                );
+                tracing::debug!("mDNS advertisement withdrawn ({}, {done:?})", self.fullname);
             }
             Err(e) => tracing::debug!("mDNS unregister failed ({}): {e}", self.fullname),
         }
@@ -375,7 +368,10 @@ mod tests {
             "a1b2c3deadbeef"
         );
         // Unknown fullname falls back to itself.
-        assert_eq!(t.removed("unknown._streamcast._udp.local."), "unknown._streamcast._udp.local.");
+        assert_eq!(
+            t.removed("unknown._streamcast._udp.local."),
+            "unknown._streamcast._udp.local."
+        );
     }
 
     #[test]
@@ -391,7 +387,10 @@ mod tests {
         let expired = t.expire(now + Duration::from_secs(151), Duration::from_secs(150));
         assert_eq!(expired, vec!["old".to_string()]);
         // Expiry also drops the fullname mapping (no later stale hit).
-        assert_eq!(t.removed("old._streamcast._udp.local."), "old._streamcast._udp.local.");
+        assert_eq!(
+            t.removed("old._streamcast._udp.local."),
+            "old._streamcast._udp.local."
+        );
         // Fresh stream still maps correctly afterwards.
         assert_eq!(t.removed("new._streamcast._udp.local."), "new");
     }

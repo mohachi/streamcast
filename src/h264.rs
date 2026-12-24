@@ -37,7 +37,14 @@ fn rgb_to_cr(r: i32, g: i32, b: i32) -> u8 {
 
 /// Convert tight RGBA (`width*height*4`, width/height even) into I420
 /// planes. `y`/`u`/`v` must be sized `w*h`, `w*h/4`, `w*h/4`.
-pub fn rgba_to_i420(rgba: &[u8], width: u32, height: u32, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+pub fn rgba_to_i420(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) {
     let w = width as usize;
     let h = height as usize;
     debug_assert_eq!(rgba.len(), w * h * 4);
@@ -84,7 +91,9 @@ pub struct H264Encoder {
 impl H264Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-            return Err(format!("H264 needs even non-zero dims, got {width}x{height}"));
+            return Err(format!(
+                "H264 needs even non-zero dims, got {width}x{height}"
+            ));
         }
         let enc = unsafe {
             let mut param: x::x264_param_t = std::mem::zeroed();
@@ -125,7 +134,14 @@ impl H264Encoder {
     /// an Annex-B access unit. Empty vec = encoder buffered the frame
     /// (not expected with zerolatency tune, but handled).
     pub fn encode_frame(&mut self, rgba: &[u8], force_idr: bool) -> Result<Vec<u8>, String> {
-        rgba_to_i420(rgba, self.width, self.height, &mut self.y, &mut self.u, &mut self.v);
+        rgba_to_i420(
+            rgba,
+            self.width,
+            self.height,
+            &mut self.y,
+            &mut self.u,
+            &mut self.v,
+        );
         let w = self.width as usize;
         let mut out = Vec::with_capacity(64 * 1024);
         let mut first = true;
@@ -161,13 +177,8 @@ impl H264Encoder {
                 let mut nal: *mut x::x264_nal_t = std::ptr::null_mut();
                 let mut n_nal: c_int = 0;
                 let mut pic_out: x::x264_picture_t = std::mem::zeroed();
-                let r = x::x264_encoder_encode(
-                    self.enc,
-                    &mut nal,
-                    &mut n_nal,
-                    &mut pic,
-                    &mut pic_out,
-                );
+                let r =
+                    x::x264_encoder_encode(self.enc, &mut nal, &mut n_nal, &mut pic, &mut pic_out);
                 if r >= 0 && n_nal > 0 && !nal.is_null() {
                     for i in 0..n_nal as isize {
                         let n = &*nal.offset(i);
@@ -310,10 +321,14 @@ impl VaapiEncoder {
         probe: bool,
     ) -> Result<Self, String> {
         if in_w == 0 || in_h == 0 || in_w % 2 != 0 || in_h % 2 != 0 {
-            return Err(format!("VAAPI needs even non-zero input dims, got {in_w}x{in_h}"));
+            return Err(format!(
+                "VAAPI needs even non-zero input dims, got {in_w}x{in_h}"
+            ));
         }
         if out_w == 0 || out_h == 0 || out_w % 2 != 0 || out_h % 2 != 0 {
-            return Err(format!("VAAPI needs even non-zero output dims, got {out_w}x{out_h}"));
+            return Err(format!(
+                "VAAPI needs even non-zero output dims, got {out_w}x{out_h}"
+            ));
         }
         let mut enc = Self {
             in_w,
@@ -374,11 +389,9 @@ impl VaapiEncoder {
         enc.pending_ts.clear(); // probe frames' timestamps are not real frames
         if !probed {
             enc.shutdown();
-            return Err(
-                "vaapi probe: ffmpeg produced no access unit within 2s \
+            return Err("vaapi probe: ffmpeg produced no access unit within 2s \
                  (missing VAAPI driver? try installing intel-media-driver / mesa-amdgpu)"
-                    .into(),
-            );
+                .into());
         }
         Ok(enc)
     }
@@ -410,7 +423,16 @@ impl VaapiEncoder {
             .args(["-b:v", &format!("{}k", self.bitrate_kbps)])
             .args(["-maxrate", &format!("{}k", self.bitrate_kbps)])
             .args(["-bufsize", &format!("{}k", self.bitrate_kbps)])
-            .args(["-g", &gop.to_string(), "-bf", "0", "-aud", "1", "-flush_packets", "1"])
+            .args([
+                "-g",
+                &gop.to_string(),
+                "-bf",
+                "0",
+                "-aud",
+                "1",
+                "-flush_packets",
+                "1",
+            ])
             .args(["-f", "h264", "pipe:1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -657,9 +679,7 @@ pub fn make_video_encoder(
         {
             match H264Encoder::new(out_w, out_h, fps, bitrate_kbps) {
                 Ok(e) => (Some(VideoEncoder::Software(e)), note),
-                Err(e2) => {
-                    (None, Some(format!("{e2} (software fallback also failed)")))
-                }
+                Err(e2) => (None, Some(format!("{e2} (software fallback also failed)"))),
             }
         }
         #[cfg(not(feature = "x264"))]
@@ -679,7 +699,16 @@ pub fn make_video_encoder(
                     "no /dev/dri/renderD* device — using libx264 software encode".into(),
                 ));
             };
-            match VaapiEncoder::new(in_w, in_h, out_w, out_h, fps, bitrate_kbps, device.clone(), probe) {
+            match VaapiEncoder::new(
+                in_w,
+                in_h,
+                out_w,
+                out_h,
+                fps,
+                bitrate_kbps,
+                device.clone(),
+                probe,
+            ) {
                 Ok(e) => (Some(VideoEncoder::Vaapi(e)), None),
                 Err(err) => software(Some(format!(
                     "hardware encode unavailable on {device} ({err}) — using libx264"
@@ -704,8 +733,14 @@ mod tests {
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         // row0: black, white, red, green ; row1: blue, black, white, red
         let cols: [[u8; 3]; 8] = [
-            [0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 0],
-            [0, 0, 255], [0, 0, 0], [255, 255, 255], [255, 0, 0],
+            [0, 0, 0],
+            [255, 255, 255],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [0, 0, 0],
+            [255, 255, 255],
+            [255, 0, 0],
         ];
         for (i, c) in cols.iter().enumerate() {
             rgba[i * 4..i * 4 + 3].copy_from_slice(c);
@@ -786,7 +821,10 @@ mod tests {
         junk_stream.extend_from_slice(&stream);
         let got3 = sp3.push(&junk_stream);
         assert_eq!(got3.len(), 2);
-        assert!(got3[0].starts_with(&[0xFF, 0xEE]), "leading junk rides with first AU");
+        assert!(
+            got3[0].starts_with(&[0xFF, 0xEE]),
+            "leading junk rides with first AU"
+        );
     }
 
     #[test]
@@ -803,7 +841,10 @@ mod tests {
                 let rgba = vec![128u8; 64 * 48 * 4];
                 let mut aus = Vec::new();
                 for _ in 0..5 {
-                    aus.extend(enc.encode(&rgba, false, Instant::now()).expect("vaapi encode"));
+                    aus.extend(
+                        enc.encode(&rgba, false, Instant::now())
+                            .expect("vaapi encode"),
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 assert!(!aus.is_empty(), "vaapi produced no access units");
@@ -834,7 +875,9 @@ mod tests {
     fn vaapi_encoder_scales_on_gpu() {
         // Input 320x240 -> output 160x120 via scale_vaapi. Skips
         // gracefully where VAAPI is unavailable (probe fails).
-        let Some(device) = detect_render_device() else { return };
+        let Some(device) = detect_render_device() else {
+            return;
+        };
         let mut enc = match VaapiEncoder::new(320, 240, 160, 120, 30, 500, device, true) {
             Ok(e) => e,
             Err(e) => {
@@ -842,11 +885,17 @@ mod tests {
                 return;
             }
         };
-        assert_eq!((enc.in_w, enc.in_h, enc.out_w, enc.out_h), (320, 240, 160, 120));
+        assert_eq!(
+            (enc.in_w, enc.in_h, enc.out_w, enc.out_h),
+            (320, 240, 160, 120)
+        );
         let rgba = vec![90u8; 320 * 240 * 4];
         let mut aus = Vec::new();
         for _ in 0..6 {
-            aus.extend(enc.encode(&rgba, false, Instant::now()).expect("scaled encode"));
+            aus.extend(
+                enc.encode(&rgba, false, Instant::now())
+                    .expect("scaled encode"),
+            );
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         assert!(!aus.is_empty(), "scaled vaapi produced no AUs");

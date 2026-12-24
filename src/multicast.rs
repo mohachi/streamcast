@@ -41,7 +41,12 @@ impl MulticastConfig {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         let r = z ^ (z >> 31);
-        let group = Ipv4Addr::new(239, 192 + (r % 4) as u8, (r >> 8) as u8 % 7, (r >> 16) as u8);
+        let group = Ipv4Addr::new(
+            239,
+            192 + (r % 4) as u8,
+            (r >> 8) as u8 % 7,
+            (r >> 16) as u8,
+        );
         // Keep the third octet small-ish by construction above (mod 7
         // is just entropy variety; any value in the /14 is legal).
         let port = 20_000 + (r >> 24) as u16 % 20_000;
@@ -150,7 +155,10 @@ fn sender_socket(interface: Ipv4Addr) -> std::io::Result<std::net::UdpSocket> {
     // Phase 3A test setup) must hear each other. Receivers filter
     // out their own stream by instance id at the session layer.
     socket.set_multicast_loop_v4(true)?;
-    socket.bind(&socket2::SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))?;
+    socket.bind(&socket2::SockAddr::from(SocketAddrV4::new(
+        Ipv4Addr::UNSPECIFIED,
+        0,
+    )))?;
     Ok(std::net::UdpSocket::from(socket))
 }
 

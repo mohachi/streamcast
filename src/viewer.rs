@@ -60,10 +60,17 @@ mod tests {
                 b'}' => brc -= 1,
                 _ => {}
             }
-            assert!(par >= 0 && brk >= 0 && brc >= 0, "unbalanced closing bracket near byte {i}");
+            assert!(
+                par >= 0 && brk >= 0 && brc >= 0,
+                "unbalanced closing bracket near byte {i}"
+            );
             i += 1;
         }
-        assert_eq!((par, brk, brc), (0, 0, 0), "viewer script brackets must balance");
+        assert_eq!(
+            (par, brk, brc),
+            (0, 0, 0),
+            "viewer script brackets must balance"
+        );
     }
 
     #[test]

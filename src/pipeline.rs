@@ -21,7 +21,12 @@ impl Frame {
             (width as usize) * (height as usize) * 4,
             "RGBA buffer size mismatch for {width}x{height}"
         );
-        Self { width, height, rgba, captured_at }
+        Self {
+            width,
+            height,
+            rgba,
+            captured_at,
+        }
     }
 
     pub fn solid(width: u32, height: u32, px: [u8; 4]) -> Self {
@@ -29,7 +34,12 @@ impl Frame {
         for _ in 0..(width * height) {
             rgba.extend_from_slice(&px);
         }
-        Self { width, height, rgba, captured_at: Instant::now() }
+        Self {
+            width,
+            height,
+            rgba,
+            captured_at: Instant::now(),
+        }
     }
 
     pub fn age(&self) -> std::time::Duration {
@@ -49,7 +59,10 @@ pub struct LatencyQueue<T> {
 impl<T> LatencyQueue<T> {
     pub fn new(capacity: usize) -> Self {
         assert!(capacity >= 1, "latency queue capacity must be >= 1");
-        Self { queue: VecDeque::with_capacity(capacity), capacity }
+        Self {
+            queue: VecDeque::with_capacity(capacity),
+            capacity,
+        }
     }
     pub fn capacity(&self) -> usize {
         self.capacity

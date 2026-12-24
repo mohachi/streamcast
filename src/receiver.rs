@@ -183,19 +183,25 @@ pub fn spawn_receiver(
             if tx.is_closed() {
                 break;
             }
-            let Some(dgram) = parse_packet(&buf[..n]) else { continue };
+            let Some(dgram) = parse_packet(&buf[..n]) else {
+                continue;
+            };
             packets += 1;
             if let Some(unit) = reasm.push(&dgram) {
                 units += 1;
                 if tx.try_send(unit).is_err() {
-                    tracing::debug!("multicast receiver: consumer channel full/closed, dropping unit");
+                    tracing::debug!(
+                        "multicast receiver: consumer channel full/closed, dropping unit"
+                    );
                 }
             }
             if packets % 5000 == 0 {
                 tracing::debug!("multicast receiver {group}:{port}: {packets} pkts, {units} units");
             }
         }
-        tracing::debug!("multicast receiver {group}:{port} stopped ({packets} pkts, {units} units)");
+        tracing::debug!(
+            "multicast receiver {group}:{port} stopped ({packets} pkts, {units} units)"
+        );
     }))
 }
 
@@ -239,7 +245,10 @@ mod tests {
             ReceivedUnit::VideoAu { annexb, .. } => {
                 assert_eq!(
                     annexb,
-                    vec![0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x68, 4, 5, 0, 0, 0, 1, 0x65, 6, 7, 8, 9]
+                    vec![
+                        0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x68, 4, 5, 0, 0, 0, 1, 0x65, 6, 7,
+                        8, 9
+                    ]
                 );
             }
             _ => panic!("expected video AU"),
@@ -251,11 +260,18 @@ mod tests {
         let mut r = Reassembler::new();
         // FU-A for a slice NAL (type 5 => indicator 0x65), 3 fragments.
         let ind = 0x7Cu8; // FU-A indicator: NRI=3, type=28 (fu_type rides in fu_header)
-        assert!(r.push(&dg(102, false, 1, 100, &[ind, 0x80 | 5, 10, 11])).is_none());
+        assert!(r
+            .push(&dg(102, false, 1, 100, &[ind, 0x80 | 5, 10, 11]))
+            .is_none());
         assert!(r.push(&dg(102, false, 2, 100, &[ind, 5, 12, 13])).is_none());
-        let out = r.push(&dg(102, true, 3, 100, &[ind, 0x40 | 5, 14])).unwrap();
+        let out = r
+            .push(&dg(102, true, 3, 100, &[ind, 0x40 | 5, 14]))
+            .unwrap();
         match out {
-            ReceivedUnit::VideoAu { annexb, rtp_timestamp } => {
+            ReceivedUnit::VideoAu {
+                annexb,
+                rtp_timestamp,
+            } => {
                 assert_eq!(rtp_timestamp, 100);
                 assert_eq!(annexb, vec![0, 0, 0, 1, 0x65, 10, 11, 12, 13, 14]);
             }
@@ -294,7 +310,10 @@ mod tests {
         let mut r = Reassembler::new();
         let out = r.push(&dg(111, false, 1, 480, b"opusdata")).unwrap();
         match out {
-            ReceivedUnit::AudioOpus { opus, rtp_timestamp } => {
+            ReceivedUnit::AudioOpus {
+                opus,
+                rtp_timestamp,
+            } => {
                 assert_eq!(opus, b"opusdata");
                 assert_eq!(rtp_timestamp, 480);
             }
@@ -332,7 +351,11 @@ mod tests {
             90000,
         );
         let packets = pk
-            .packetize(Instant::now(), &axum::body::Bytes::copy_from_slice(&au), 3000)
+            .packetize(
+                Instant::now(),
+                &axum::body::Bytes::copy_from_slice(&au),
+                3000,
+            )
             .unwrap();
         let mut r = Reassembler::new();
         let mut emitted = None;
@@ -345,7 +368,10 @@ mod tests {
         }
         match emitted {
             Some(ReceivedUnit::VideoAu { annexb, .. }) => {
-                assert_eq!(annexb, au, "reassembled AU must equal the original Annex-B AU");
+                assert_eq!(
+                    annexb, au,
+                    "reassembled AU must equal the original Annex-B AU"
+                );
             }
             other => panic!("expected reassembled AU, got {other:?}"),
         }

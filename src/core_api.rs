@@ -57,12 +57,8 @@ impl StreamcastCore {
             .build()
             .expect("core tokio runtime");
         let stats = Arc::new(Stats::new());
-        let hub = WebrtcHub::new(
-            runtime.handle().clone(),
-            Arc::clone(&stats),
-            audio_enabled,
-        )
-        .expect("webrtc hub");
+        let hub = WebrtcHub::new(runtime.handle().clone(), Arc::clone(&stats), audio_enabled)
+            .expect("webrtc hub");
         Self {
             runtime,
             hub,
@@ -141,10 +137,8 @@ impl StreamcastCore {
                 if d <= 0 {
                     Duration::from_millis(33)
                 } else {
-                    Duration::from_millis(d as u64).clamp(
-                        Duration::from_millis(1),
-                        Duration::from_millis(250),
-                    )
+                    Duration::from_millis(d as u64)
+                        .clamp(Duration::from_millis(1), Duration::from_millis(250))
                 }
             }
             None => Duration::from_millis(33),
@@ -206,18 +200,19 @@ impl StreamcastCore {
         let mut rx_guard = self.unit_rx.lock().unwrap();
         let rx = rx_guard.as_mut()?;
         let unit = self.runtime.block_on(async move {
-            tokio::time::timeout(
-                Duration::from_millis(timeout_ms.max(0) as u64),
-                rx.recv(),
-            )
-            .await
-            .ok()
-            .flatten()
+            tokio::time::timeout(Duration::from_millis(timeout_ms.max(0) as u64), rx.recv())
+                .await
+                .ok()
+                .flatten()
         })?;
         drop(rx_guard);
         let applied = match &unit {
-            ReceivedUnit::VideoAu { rtp_timestamp, .. } => AppliedUnit::Video { rtp_timestamp: *rtp_timestamp },
-            ReceivedUnit::AudioOpus { rtp_timestamp, .. } => AppliedUnit::Audio { rtp_timestamp: *rtp_timestamp },
+            ReceivedUnit::VideoAu { rtp_timestamp, .. } => AppliedUnit::Video {
+                rtp_timestamp: *rtp_timestamp,
+            },
+            ReceivedUnit::AudioOpus { rtp_timestamp, .. } => AppliedUnit::Audio {
+                rtp_timestamp: *rtp_timestamp,
+            },
         };
         *self.pending_unit.lock().unwrap() = Some(unit);
         Some(applied)

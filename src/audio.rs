@@ -294,7 +294,9 @@ impl AudioSource for MixedSource {
             (Some(x), Some(y)) => Some(
                 x.iter()
                     .zip(&y)
-                    .map(|(p, q)| (*p as i32 + *q as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+                    .map(|(p, q)| {
+                        (*p as i32 + *q as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                    })
                     .collect(),
             ),
             (Some(x), None) => Some(x),
@@ -330,7 +332,11 @@ impl ParecSource {
             .stdout
             .take()
             .ok_or_else(|| "parec stdout missing".to_string())?;
-        Ok(Self { child, stdout, buf: vec![0u8; BLOCK_BYTES] })
+        Ok(Self {
+            child,
+            stdout,
+            buf: vec![0u8; BLOCK_BYTES],
+        })
     }
 }
 
@@ -445,9 +451,15 @@ mod tests {
         let loud2 = FixedSource(vec![30_000i16; BLOCK_SAMPLES]);
         let mut m = MixedSource::new(Box::new(loud), Box::new(loud2));
         let out = m.next_block().unwrap();
-        assert!(out.iter().all(|v| *v == i16::MAX), "30000+30000 must clamp to i16::MAX");
+        assert!(
+            out.iter().all(|v| *v == i16::MAX),
+            "30000+30000 must clamp to i16::MAX"
+        );
 
-        let mut m = MixedSource::new(Box::new(NoneSource), Box::new(FixedSource(vec![7; BLOCK_SAMPLES])));
+        let mut m = MixedSource::new(
+            Box::new(NoneSource),
+            Box::new(FixedSource(vec![7; BLOCK_SAMPLES])),
+        );
         assert!(m.next_block().unwrap().iter().all(|v| *v == 7));
 
         let mut m = MixedSource::new(Box::new(NoneSource), Box::new(NoneSource));
@@ -461,14 +473,27 @@ mod tests {
         let mut tone = ToneSource::new();
         let pcm = tone.next_block().unwrap();
         let packet = enc.encode(&pcm).expect("encode");
-        assert!(!packet.is_empty() && packet.len() < 1000, "packet {}B", packet.len());
+        assert!(
+            !packet.is_empty() && packet.len() < 1000,
+            "packet {}B",
+            packet.len()
+        );
         let back = dec.decode(&packet).expect("decode");
-        assert!((back.len() as i32 - BLOCK_SAMPLES as i32).abs() <= 2 * CHANNELS as i32, "decoded {} samples", back.len());
+        assert!(
+            (back.len() as i32 - BLOCK_SAMPLES as i32).abs() <= 2 * CHANNELS as i32,
+            "decoded {} samples",
+            back.len()
+        );
         let energy = |v: &[i16]| -> f64 { v.iter().map(|s| (*s as f64) * (*s as f64)).sum() };
         let ratio = energy(&back) / energy(&pcm);
-        assert!(ratio > 0.3 && ratio < 3.0, "roundtrip energy ratio {ratio:.2}");
+        assert!(
+            ratio > 0.3 && ratio < 3.0,
+            "roundtrip energy ratio {ratio:.2}"
+        );
         // Silence encodes to a tiny packet (comfort noise / SILC), still valid.
-        let sp = enc.encode(&vec![0i16; BLOCK_SAMPLES]).expect("encode silence");
+        let sp = enc
+            .encode(&vec![0i16; BLOCK_SAMPLES])
+            .expect("encode silence");
         assert!(!sp.is_empty());
         assert!(dec.decode(&sp).is_ok());
     }

@@ -26,7 +26,11 @@ fn main() {
                 }
                 println!(
                     "found: name={} id={} mcast={}:{} webrtc={:?} addrs={:?}",
-                    s.name, s.instance_id, s.multicast_ip, s.multicast_port, s.webrtc_url,
+                    s.name,
+                    s.instance_id,
+                    s.multicast_ip,
+                    s.multicast_port,
+                    s.webrtc_url,
                     s.addresses
                 );
                 found = Some(s);
@@ -61,9 +65,9 @@ fn main() {
     let mut first_keyframe: Option<Vec<u8>> = None;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(45) {
-        let unit = match rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(500), urx.recv()).await
-        }) {
+        let unit = match rt
+            .block_on(async { tokio::time::timeout(Duration::from_millis(500), urx.recv()).await })
+        {
             Ok(Some(u)) => u,
             Ok(None) => break,
             Err(_) => continue,
@@ -72,9 +76,7 @@ fn main() {
             ReceivedUnit::VideoAu { annexb, .. } => {
                 video_aus += 1;
                 // Decodable standalone only if it carries an SPS.
-                if first_keyframe.is_none()
-                    && annexb.windows(5).any(|w| w == [0, 0, 0, 1, 0x67])
-                {
+                if first_keyframe.is_none() && annexb.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]) {
                     first_keyframe = Some(annexb.clone());
                 }
             }
@@ -84,14 +86,26 @@ fn main() {
             break;
         }
     }
-    println!("received {video_aus} video AUs, {audio_frames} opus frames in {:?}", start.elapsed());
+    println!(
+        "received {video_aus} video AUs, {audio_frames} opus frames in {:?}",
+        start.elapsed()
+    );
     let au = first_keyframe.expect("no keyframe-sized AU captured");
     let au_path = "/tmp/opencode/probe-au.h264";
     std::fs::write(au_path, &au).expect("write AU");
     println!("wrote first keyframe AU ({} bytes) to {au_path}", au.len());
     let png_path = "/tmp/opencode/probe-frame.png";
     let status = std::process::Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-i", au_path, "-frames:v", "1", png_path])
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            au_path,
+            "-frames:v",
+            "1",
+            png_path,
+        ])
         .status()
         .expect("run ffmpeg");
     println!("ffmpeg decode status: {status} -> {png_path}");

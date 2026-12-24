@@ -29,8 +29,16 @@ pub trait FrameSource {
 /// Gradient background + a white box sweeping horizontally + a blinking
 /// border that toggles every 500 ms (handy for eyeball latency checks).
 pub fn pattern_rgba(x: u32, y: u32, w: u32, h: u32, t_ms: u64) -> [u8; 4] {
-    let fx = if w <= 1 { 0.0 } else { x as f64 / (w - 1) as f64 };
-    let fy = if h <= 1 { 0.0 } else { y as f64 / (h - 1) as f64 };
+    let fx = if w <= 1 {
+        0.0
+    } else {
+        x as f64 / (w - 1) as f64
+    };
+    let fy = if h <= 1 {
+        0.0
+    } else {
+        y as f64 / (h - 1) as f64
+    };
     // Diagonal gradient drifting with time.
     let phase = ((t_ms / 1000) % 256) as u32;
     let mut r = (fx * 200.0) as u32;
@@ -53,7 +61,12 @@ pub fn pattern_rgba(x: u32, y: u32, w: u32, h: u32, t_ms: u64) -> [u8; 4] {
 
     // Blinking frame (toggles at 2 Hz).
     let border = 6u32.min(w / 2).min(h / 2);
-    if (t_ms / 500).is_multiple_of(2) && (x < border || y < border || x >= w.saturating_sub(border) || y >= h.saturating_sub(border)) {
+    if (t_ms / 500).is_multiple_of(2)
+        && (x < border
+            || y < border
+            || x >= w.saturating_sub(border)
+            || y >= h.saturating_sub(border))
+    {
         return [255, 0, 0, 255];
     }
 
@@ -82,7 +95,14 @@ pub fn draw_cursor(rgba: &mut [u8], w: u32, h: u32, t_ms: u64) {
     let (cx, cy) = cursor_pos(w, h, t_ms);
     // Arrow silhouette rows: (dx_range, len) — tip at top-left.
     let rows: [(i32, i32); 8] = [
-        (0, 2), (0, 4), (0, 6), (0, 8), (0, 6), (4, 6), (6, 8), (8, 10),
+        (0, 2),
+        (0, 4),
+        (0, 6),
+        (0, 8),
+        (0, 6),
+        (4, 6),
+        (6, 8),
+        (8, 10),
     ];
     let set = |rgba: &mut [u8], x: i32, y: i32, px: [u8; 4]| {
         if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
@@ -107,7 +127,12 @@ pub fn draw_cursor(rgba: &mut [u8], w: u32, h: u32, t_ms: u64) {
 
 impl SyntheticSource {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, started: Instant::now(), show_cursor: true }
+        Self {
+            width,
+            height,
+            started: Instant::now(),
+            show_cursor: true,
+        }
     }
 
     pub fn with_cursor(mut self, show_cursor: bool) -> Self {
@@ -128,7 +153,12 @@ impl SyntheticSource {
         if self.show_cursor {
             draw_cursor(&mut rgba, self.width, self.height, t_ms);
         }
-        Frame { width: self.width, height: self.height, rgba, captured_at: started }
+        Frame {
+            width: self.width,
+            height: self.height,
+            rgba,
+            captured_at: started,
+        }
     }
 }
 
@@ -165,10 +195,8 @@ pub struct ScreenSource {
 #[cfg(feature = "capture-xcap")]
 impl ScreenSource {
     pub fn new() -> Result<Self, String> {
-        let display =
-            scrap::Display::primary().map_err(|e| format!("no primary display: {e}"))?;
-        let capturer =
-            scrap::Capturer::new(display).map_err(|e| format!("capturer init: {e}"))?;
+        let display = scrap::Display::primary().map_err(|e| format!("no primary display: {e}"))?;
+        let capturer = scrap::Capturer::new(display).map_err(|e| format!("capturer init: {e}"))?;
         Ok(Self { capturer })
     }
 }
@@ -183,7 +211,12 @@ impl FrameSource for ScreenSource {
                 if rgba.len() != (w * h * 4) as usize {
                     return None;
                 }
-                Some(Frame { width: w, height: h, rgba, captured_at: Instant::now() })
+                Some(Frame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    captured_at: Instant::now(),
+                })
             }
             Err(e) if e.to_string().to_lowercase().contains("would block") => None,
             Err(_) => None,
@@ -268,7 +301,9 @@ pub fn make_source(
             tracing::warn!("real screen capture unavailable ({reason}); using synthetic pattern");
             (
                 Box::new(SyntheticSource::new(fallback_w, fallback_h).with_cursor(show_cursor)),
-                Some(format!("screen capture unavailable ({reason}) — showing synthetic test pattern")),
+                Some(format!(
+                    "screen capture unavailable ({reason}) — showing synthetic test pattern"
+                )),
             )
         }
     }
@@ -303,8 +338,16 @@ mod tests {
         // At t=0 box starts at left edge mid-height; at t=2000 it's mid-screen.
         let p0 = pattern_rgba(5, h / 2 + 2, w, h, 0);
         let p_mid = pattern_rgba(5, h / 2 + 2, w, h, 2000);
-        assert_eq!(p0, [255, 255, 255, 255], "box should cover left edge at t=0");
-        assert_ne!(p_mid, [255, 255, 255, 255], "box should have moved away by t=2s");
+        assert_eq!(
+            p0,
+            [255, 255, 255, 255],
+            "box should cover left edge at t=0"
+        );
+        assert_ne!(
+            p_mid,
+            [255, 255, 255, 255],
+            "box should have moved away by t=2s"
+        );
     }
 
     #[test]
@@ -329,7 +372,13 @@ mod tests {
 
     #[test]
     fn make_source_synthetic_is_immediate() {
-        let (mut src, note) = make_source(SourceKind::Synthetic, 64, 48, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), true);
+        let (mut src, note) = make_source(
+            SourceKind::Synthetic,
+            64,
+            48,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
+        );
         assert!(note.is_none());
         let f = src.next_frame().unwrap();
         assert_eq!((f.width, f.height), (64, 48));
@@ -338,7 +387,13 @@ mod tests {
     #[cfg(not(feature = "capture-xcap"))]
     #[test]
     fn make_source_screen_falls_back_without_feature() {
-        let (mut src, note) = make_source(SourceKind::Screen, 64, 48, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), true);
+        let (mut src, note) = make_source(
+            SourceKind::Screen,
+            64,
+            48,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
+        );
         assert!(note.is_some());
         assert!(src.next_frame().is_some());
     }
@@ -353,11 +408,18 @@ mod tests {
         // The tip pixel is the white cursor fill.
         let (cx, cy) = cursor_pos(320, 240, 1000);
         let i = ((cy as u32 * 320 + cx as u32) * 4) as usize;
-        assert_eq!(&a.rgba[i..i + 4], &[255, 255, 255, 255], "cursor tip at ({cx},{cy})");
+        assert_eq!(
+            &a.rgba[i..i + 4],
+            &[255, 255, 255, 255],
+            "cursor tip at ({cx},{cy})"
+        );
         // Toggling off in make_source reaches the synthetic fallback too.
         let (mut src, _) = make_source(
-            SourceKind::Synthetic, 64, 48,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false,
+            SourceKind::Synthetic,
+            64,
+            48,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            false,
         );
         let f = src.next_frame().unwrap();
         let i2 = {
@@ -381,9 +443,15 @@ mod tests {
     #[test]
     fn frame_interval_math() {
         let i60 = frame_interval(60);
-        assert!(i60 > Duration::from_micros(16600) && i60 < Duration::from_micros(16700), "{i60:?}");
+        assert!(
+            i60 > Duration::from_micros(16600) && i60 < Duration::from_micros(16700),
+            "{i60:?}"
+        );
         assert_eq!(frame_interval(0), Duration::from_millis(33));
         let i30 = frame_interval(30);
-        assert!(i30 > Duration::from_millis(33) && i30 < Duration::from_millis(34), "{i30:?}");
+        assert!(
+            i30 > Duration::from_millis(33) && i30 < Duration::from_millis(34),
+            "{i30:?}"
+        );
     }
 }
