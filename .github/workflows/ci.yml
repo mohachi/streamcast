@@ -22,12 +22,17 @@ jobs:
 
       # Native libraries for x264-sys / pipewire / scrap, plus ffmpeg
       # (runtime encoder subprocess) and xvfb for display-touching tests.
+      # libopus-dev / libxcb-shm0-dev / libxcb-randr0-dev: link deps of
+      # src/audio.rs (-lopus) and scrap (-lxcb-shm/-lxcb-randr) —
+      # omitting them fails the link step. libclang-dev: libspa-sys'
+      # bindgen build script.
       - name: Install native dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libx264-dev libpipewire-0.3-dev libdbus-1-dev \
-            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
+            libxkbcommon-dev libwayland-dev libopus-dev libclang-dev \
             ffmpeg xvfb
 
       - name: Install Rust (fmt + clippy)
@@ -78,8 +83,12 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 
+      # Correct form: @v2 with the tool input. (@cargo-ndk does not
+      # resolve — that was the original job-setup failure.)
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

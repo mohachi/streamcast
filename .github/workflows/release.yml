@@ -24,12 +24,15 @@ jobs:
           sed -i "0,/^version = \".*\"/s//version = \"$V\"/" Cargo.toml
           grep "^version" Cargo.toml | head -1
 
+      # libopus-dev / libxcb-shm0-dev / libxcb-randr0-dev: link deps
+      # (see ci.yml); libclang-dev: libspa-sys' bindgen build script.
       - name: Install native dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libx264-dev libpipewire-0.3-dev libdbus-1-dev \
-            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev
+            libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
+            libxkbcommon-dev libwayland-dev libopus-dev libclang-dev
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -88,8 +91,12 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 
+      # Correct form: @v2 with the tool input. (@cargo-ndk does not
+      # resolve — that was the original job-setup failure.)
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
