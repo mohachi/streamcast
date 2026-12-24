@@ -1,8 +1,11 @@
 name: CI
 
 on:
+  # CI runs on dev pushes only. master is promoted by fast-forwarding
+  # it to an already-tested dev commit, so triggering on master too
+  # would just re-test the same SHA.
   push:
-    branches: [dev, master]
+    branches: [dev]
   pull_request:
 
 permissions:
