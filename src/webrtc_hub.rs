@@ -919,7 +919,7 @@ mod tests {
                 "test",
             );
         }
-        assert_eq!(mc.media.as_millis(), 400 * 33 + 400 * 0 + 160); // 13_360ms
+        assert_eq!(mc.media.as_millis(), 400 * 33 + 160); // 13_360ms
         assert_eq!(mc.started, Some(t0));
         assert!(mc.last_log.is_some(), "10s watchdog log should have fired");
     }
