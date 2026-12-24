@@ -1252,16 +1252,35 @@ impl eframe::App for App {
     }
 }
 
+/// Window/taskbar icon from the bundled app artwork (512px PNG).
+fn load_window_icon() -> Option<Arc<egui::IconData>> {
+    let img = image::load_from_memory(include_bytes!(
+        "../assets/hicolor/512x512/apps/streamcast.png"
+    ))
+    .ok()?
+    .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
 /// Entry point used by `main.rs` (same signature as the old Iced host).
 pub fn run(settings: Settings) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| anyhow::anyhow!("tokio runtime: {e}"))?;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([720.0, 500.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([720.0, 500.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- streamcast app icon: brand-blue tile, white screen with play cutout, broadcast arcs -->
+  <rect x="0" y="0" width="1024" height="1024" rx="224" fill="#3D7BFD"/>
+  <!-- broadcast arcs (center 792,322; radii 84/148/212; -90deg..-15deg) -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="42" stroke-linecap="round">
+    <path d="M 792 238 A 84 84 0 0 1 873.1 300.3"/>
+    <path d="M 792 174 A 148 148 0 0 1 935.0 283.7"/>
+    <path d="M 792 110 A 212 212 0 0 1 996.8 267.1"/>
+  </g>
+  <!-- screen -->
+  <rect x="212" y="302" width="600" height="420" rx="54" fill="#FFFFFF"/>
+  <!-- play triangle (tile color = cutout) -->
+  <polygon points="452,412 452,612 632,512" fill="#3D7BFD"/>
+</svg>

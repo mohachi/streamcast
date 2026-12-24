@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=streamcast
+Comment=Share your screen on the LAN and watch nearby streams
+Exec=streamcast
+Icon=streamcast
+Terminal=false
+Categories=Network;AudioVideo;
+Keywords=stream;screen;cast;webrtc;lan;
+StartupWMClass=streamcast
