@@ -345,7 +345,9 @@ impl AudioSource for ParecSource {
         match self.stdout.read_exact(&mut self.buf) {
             Ok(()) => Some(
                 self.buf
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| i16::from_le_bytes([c[0], c[1]]))
                     .collect(),
             ),
@@ -433,7 +435,7 @@ mod tests {
         assert!(peak > 1000, "tone too quiet: peak {peak}");
         assert!(peak < i16::MAX as u16 / 4, "tone unexpectedly loud: {peak}");
         // Both channels identical (mono tone duplicated).
-        assert!(b.chunks_exact(2).all(|c| c[0] == c[1]));
+        assert!(b.as_chunks::<2>().0.iter().all(|c| c[0] == c[1]));
         // Phase advances: next block differs.
         let b2 = t.next_block().unwrap();
         assert_ne!(b, b2);

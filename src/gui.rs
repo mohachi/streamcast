@@ -817,11 +817,8 @@ impl App {
         for tile in &mut self.tiles {
             let Some(worker) = &tile.worker else { continue };
             let mut latest: Option<Vec<u8>> = None;
-            loop {
-                match worker.frame_rx.try_recv() {
-                    Ok(frame) => latest = Some(frame),
-                    Err(_) => break,
-                }
+            while let Ok(frame) = worker.frame_rx.try_recv() {
+                latest = Some(frame);
             }
             if let Some(frame) = latest {
                 tile.last_frame_at = Some(Instant::now());
@@ -854,7 +851,7 @@ impl App {
             if tile.texture.is_some()
                 && tile
                     .last_frame_at
-                    .map_or(true, |t| t.elapsed() > Duration::from_secs(5))
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
             {
                 tile.texture = None;
                 tile.fps = 0.0;

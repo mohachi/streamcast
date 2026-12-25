@@ -175,7 +175,7 @@ impl FrameSource for SyntheticSource {
 /// Convert scrap's BGRA pixels to our RGBA layout (pure, tested).
 pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         out.push(px[2]);
         out.push(px[1]);
         out.push(px[0]);

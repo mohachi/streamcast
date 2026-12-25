@@ -52,7 +52,7 @@ pub fn rgba_to_i420(
     for row in 0..h {
         let src = &rgba[row * w * 4..(row + 1) * w * 4];
         let dst = &mut y[row * w..(row + 1) * w];
-        for (d, px) in dst.iter_mut().zip(src.chunks_exact(4)) {
+        for (d, px) in dst.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
             *d = rgb_to_y(px[0] as i32, px[1] as i32, px[2] as i32);
         }
     }
@@ -63,7 +63,7 @@ pub fn rgba_to_i420(
             let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
             for dy in 0..2 {
                 for dx in 0..2 {
-                    let i = (((by * 2 + dy) * w + (bx * 2 + dx)) * 4) as usize;
+                    let i = ((by * 2 + dy) * w + (bx * 2 + dx)) * 4;
                     r += rgba[i] as i32;
                     g += rgba[i + 1] as i32;
                     b += rgba[i + 2] as i32;
@@ -90,7 +90,7 @@ pub struct H264Encoder {
 #[cfg(feature = "x264")]
 impl H264Encoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(format!(
                 "H264 needs even non-zero dims, got {width}x{height}"
             ));
@@ -310,6 +310,10 @@ pub struct VaapiEncoder {
 impl VaapiEncoder {
     /// Create + probe. Err = VAAPI unusable here (no driver/device/
     /// ffmpeg, or no AU produced) — caller falls back to software.
+    // In/out dims + fps/bitrate/device/probe as plain args: this is
+    // a constructor called from a handful of sites; a params struct
+    // would add ceremony without clarity.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         in_w: u32,
         in_h: u32,
@@ -320,12 +324,12 @@ impl VaapiEncoder {
         device: String,
         probe: bool,
     ) -> Result<Self, String> {
-        if in_w == 0 || in_h == 0 || in_w % 2 != 0 || in_h % 2 != 0 {
+        if in_w == 0 || in_h == 0 || !in_w.is_multiple_of(2) || !in_h.is_multiple_of(2) {
             return Err(format!(
                 "VAAPI needs even non-zero input dims, got {in_w}x{in_h}"
             ));
         }
-        if out_w == 0 || out_h == 0 || out_w % 2 != 0 || out_h % 2 != 0 {
+        if out_w == 0 || out_h == 0 || !out_w.is_multiple_of(2) || !out_h.is_multiple_of(2) {
             return Err(format!(
                 "VAAPI needs even non-zero output dims, got {out_w}x{out_h}"
             ));
@@ -544,14 +548,9 @@ impl VaapiEncoder {
         self.write_frame(rgba, ts)?;
         let mut out = Vec::new();
         if let Some(rx) = &self.rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(au) => {
-                        let t = self.pending_ts.pop_front().unwrap_or(ts);
-                        out.push((t, au));
-                    }
-                    Err(_) => break,
-                }
+            while let Ok(au) = rx.try_recv() {
+                let t = self.pending_ts.pop_front().unwrap_or(ts);
+                out.push((t, au));
             }
         }
         // Watchdog (deferred-probe mode): a dead/hung ffmpeg accepts
@@ -664,6 +663,8 @@ impl VideoEncoder {
 /// Hardware failure always degrades to libx264 with an explanatory
 /// note (never to no-stream): HW encode is an optimization, not a
 /// single point of failure.
+// Same rationale as VaapiEncoder::new: flat dimension args here.
+#[allow(clippy::too_many_arguments)]
 pub fn make_video_encoder(
     kind: EncoderKind,
     in_w: u32,
@@ -865,9 +866,9 @@ mod tests {
         // Hardware kind must yield SOME encoder (vaapi or sw fallback).
         let (enc, note) = make_video_encoder(EncoderKind::Hardware, 64, 48, 64, 48, 30, 1000, true);
         let enc = enc.expect("hardware kind must fall back to software, never None");
-        if note.is_some() {
+        if let Some(note) = note {
             assert_eq!(enc.backend_label(), "libx264");
-            assert!(note.unwrap().contains("libx264"));
+            assert!(note.contains("libx264"));
         }
     }
 

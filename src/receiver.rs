@@ -195,7 +195,7 @@ pub fn spawn_receiver(
                     );
                 }
             }
-            if packets % 5000 == 0 {
+            if packets.is_multiple_of(5000) {
                 tracing::debug!("multicast receiver {group}:{port}: {packets} pkts, {units} units");
             }
         }
@@ -331,9 +331,9 @@ mod tests {
         // Annex-B AU: SPS + PPS + a 5000-byte IDR slice NAL.
         let mut au = Vec::new();
         au.extend_from_slice(&[0, 0, 0, 1, 0x67]);
-        au.extend_from_slice(&vec![0x42u8; 20]);
+        au.extend_from_slice(&[0x42u8; 20]);
         au.extend_from_slice(&[0, 0, 0, 1, 0x68]);
-        au.extend_from_slice(&vec![0xEEu8; 5]);
+        au.extend_from_slice(&[0xEEu8; 5]);
         au.extend_from_slice(&[0, 0, 0, 1, 0x65]);
         au.extend_from_slice(&vec![0xABu8; 5000]);
 

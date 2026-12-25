@@ -195,7 +195,7 @@ pub fn spawn_sender(
                 Ok(_) => sent += 1,
                 Err(e) => {
                     dropped += 1;
-                    if dropped <= 3 || dropped % 1000 == 0 {
+                    if dropped <= 3 || dropped.is_multiple_of(1000) {
                         tracing::debug!("multicast send failed ({dropped} so far): {e}");
                     }
                 }

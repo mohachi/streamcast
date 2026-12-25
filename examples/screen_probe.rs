@@ -18,7 +18,9 @@ fn mean_luminance(f: &streamcast::pipeline::Frame) -> f64 {
     }
     let sum: u64 = f
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3)
         .sum();
     sum as f64 / n as f64

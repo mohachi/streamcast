@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.IBinder
 
@@ -57,8 +58,20 @@ class ProjectionService : Service() {
             .setContentTitle("streamcast is sharing your screen")
             .setSmallIcon(android.R.drawable.sym_def_app_icon)
             .setContentIntent(openPi)
-            .addAction(android.R.drawable.ic_menu_compass, "Open", openPi)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", stopPi)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_compass),
+                    "Open",
+                    openPi,
+                ).build()
+            )
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                    "Stop",
+                    stopPi,
+                ).build()
+            )
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {

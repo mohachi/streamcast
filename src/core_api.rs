@@ -251,10 +251,7 @@ impl StreamcastCore {
     pub fn poll_unit_for(&self, id: &str) -> Option<ReceivedUnit> {
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(id)?;
-        match s.rx.try_recv() {
-            Ok(unit) => Some(unit),
-            Err(_) => None,
-        }
+        s.rx.try_recv().ok()
     }
 
     /// Take the payload bytes of the unit stashed by `next_unit`.
@@ -317,8 +314,7 @@ impl StreamcastCore {
 
     /// Compact JSON stats for shells/logs.
     pub fn stats_json(&self) -> String {
-        let s = self.hub.snapshot_stats_json();
-        s
+        self.hub.snapshot_stats_json()
     }
 
     /// This instance's discovery identity.

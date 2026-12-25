@@ -359,7 +359,7 @@ pub fn spawn_pipeline(
                     }
                     None => {
                         #[cfg(all(feature = "webrtc", feature = "multicast"))]
-                        let dup_wanted = state.webrtc.as_ref().map_or(false, |h| {
+                        let dup_wanted = state.webrtc.as_ref().is_some_and(|h| {
                             h.viewer_count() > 0 || h.multicast_active()
                         });
                         #[cfg(all(feature = "webrtc", not(feature = "multicast")))]
@@ -465,7 +465,7 @@ pub fn spawn_pipeline(
                                         let want_encode = hub.viewer_count() > 0;
                                         if want_encode {
                                             let force = hub.take_keyframe_request();
-                                            if h264_enc.as_ref().map_or(true, |e| {
+                                            if h264_enc.as_ref().is_none_or(|e| {
                                                 e.width() != tw
                                                     || e.height() != th
                                                     || e.in_width() != frame.width
@@ -556,7 +556,7 @@ pub fn spawn_pipeline(
                                                 PipelineOpts::low_box(box_w, box_h).1,
                                             );
                                             let force = hub.take_low_keyframe_request();
-                                            if h264_low_enc.as_ref().map_or(true, |e| {
+                                            if h264_low_enc.as_ref().is_none_or(|e| {
                                                 e.width() != lw
                                                     || e.height() != lh
                                                     || e.in_width() != frame.width
@@ -715,6 +715,37 @@ pub async fn run_headless(
     Ok(())
 }
 
+// Small helper: blocking recv with timeout on a broadcast receiver,
+// used only by tests (std thread has no tokio runtime context handy).
+#[cfg(test)]
+trait BlockingRecvTimeout {
+    fn blocking_recv_timeout(&mut self, timeout: Duration) -> Result<Arc<Vec<u8>>, String>;
+}
+
+#[cfg(test)]
+impl BlockingRecvTimeout for tokio::sync::broadcast::Receiver<Arc<Vec<u8>>> {
+    fn blocking_recv_timeout(&mut self, timeout: Duration) -> Result<Arc<Vec<u8>>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.try_recv() {
+                Ok(v) => return Ok(v),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    if Instant::now() >= deadline {
+                        return Err("timeout".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                    return Err(format!("lagged by {n}"));
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                    return Err("closed".into());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,37 +850,6 @@ mod tests {
                 "pipeline thread did not stop within 3s of drop"
             );
             std::thread::sleep(StdDuration::from_millis(20));
-        }
-    }
-}
-
-// Small helper: blocking recv with timeout on a broadcast receiver,
-// used only by tests (std thread has no tokio runtime context handy).
-#[cfg(test)]
-trait BlockingRecvTimeout {
-    fn blocking_recv_timeout(&mut self, timeout: Duration) -> Result<Arc<Vec<u8>>, String>;
-}
-
-#[cfg(test)]
-impl BlockingRecvTimeout for tokio::sync::broadcast::Receiver<Arc<Vec<u8>>> {
-    fn blocking_recv_timeout(&mut self, timeout: Duration) -> Result<Arc<Vec<u8>>, String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.try_recv() {
-                Ok(v) => return Ok(v),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                    if Instant::now() >= deadline {
-                        return Err("timeout".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
-                    return Err(format!("lagged by {n}"));
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
-                    return Err("closed".into());
-                }
-            }
         }
     }
 }

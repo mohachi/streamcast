@@ -676,7 +676,7 @@ async fn hub_multicast_loopback_delivers_access_units() {
     let t0 = Instant::now();
     for i in 0..12u32 {
         let mut rgba = vec![0u8; 320 * 240 * 4];
-        for (j, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (j, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let v = ((j as u32) * 7 + i * 131) % 251;
             px[0] = v as u8;
             px[1] = (255 - v) as u8;

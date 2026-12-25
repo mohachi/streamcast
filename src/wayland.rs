@@ -82,7 +82,7 @@ pub fn swizzle_to_rgba(
             out.extend_from_slice(&raw[y * stride..y * stride + row_bytes]);
             if map.force_opaque {
                 let row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-                for px in row.chunks_exact_mut(4) {
+                for px in row.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
             }
@@ -97,7 +97,12 @@ pub fn swizzle_to_rgba(
     for y in 0..h {
         let src = &raw[y * stride..y * stride + row_bytes];
         let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (s, d) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             let px = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
             let mut v = if map.swap_rb {
                 ((px & m0) << 16) | (px & m1) | ((px & m2) >> 16)
@@ -267,11 +272,11 @@ impl Drop for WaylandSource {
             if tokio::runtime::Handle::try_current().is_ok() {
                 // Already inside a runtime (shouldn't happen for this
                 // type, but be safe): close detached instead of block_on.
-                let _ = rt.spawn(async move {
+                rt.spawn(async move {
                     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
                 });
             } else {
-                let _ = rt.block_on(async {
+                rt.block_on(async {
                     let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
                 });
             }
@@ -521,7 +526,7 @@ fn pw_run(
             drop(guard);
             cvar.notify_all();
             let produced = prod_count_cb.fetch_add(1, Ordering::Relaxed) + 1;
-            if produced % 120 == 0 {
+            if produced.is_multiple_of(120) {
                 let mut last = prod_last_log_cb.lock().unwrap();
                 let elapsed = last.elapsed();
                 if elapsed >= Duration::from_secs(5) {

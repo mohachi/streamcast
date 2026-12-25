@@ -648,7 +648,6 @@ impl WebrtcHub {
                 RTCRtpCodecParameters {
                     rtp_codec: h264_codec(),
                     payload_type: H264_PAYLOAD_TYPE,
-                    ..Default::default()
                 },
                 RtpCodecKind::Video,
             )
@@ -659,7 +658,6 @@ impl WebrtcHub {
                     RTCRtpCodecParameters {
                         rtp_codec: opus_codec(),
                         payload_type: OPUS_PAYLOAD_TYPE,
-                        ..Default::default()
                     },
                     RtpCodecKind::Audio,
                 )
@@ -936,10 +934,11 @@ mod tests {
     }
 
     fn ts_pkt(ts: u32) -> Arc<Packet> {
-        let mut header = rtc::rtp::Header::default();
-        header.timestamp = ts;
         Arc::new(Packet {
-            header,
+            header: rtc::rtp::Header {
+                timestamp: ts,
+                ..Default::default()
+            },
             payload: axum::body::Bytes::from_static(b"x"),
         })
     }
