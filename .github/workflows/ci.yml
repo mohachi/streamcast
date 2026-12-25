@@ -21,7 +21,7 @@ jobs:
     name: Rust (fmt/clippy/test/build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Native libraries for x264-sys / pipewire / scrap, plus ffmpeg
       # (runtime encoder subprocess) and xvfb for display-touching tests.
@@ -59,7 +59,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin streamcast
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: streamcast-linux-x86_64
           path: target/release/streamcast
@@ -68,16 +68,16 @@ jobs:
     name: Android (native libs + APK)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Install Android SDK packages (NDK 27)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973"
 
@@ -100,20 +100,29 @@ jobs:
 
       - name: Build native libraries
         env:
+          # Pin both variables: the runner presets ANDROID_NDK_ROOT
+          # to its own preinstalled NDK, which otherwise mismatches
+          # ANDROID_NDK_HOME (cargo-ndk warning).
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
         run: >-
           cargo ndk -t arm64-v8a -t armeabi-v7a
           -o android/app/src/main/jniLibs
           build --lib --release --no-default-features --features android
 
+      # cache-read-only defaults to true on non-default branches,
+      # which would mean the Gradle cache is never saved from dev
+      # runs (CI triggers on dev only). Force read-write.
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
 
       - name: Build APK
         working-directory: android
         run: ./gradlew assembleDebug
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: streamcast-android-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk

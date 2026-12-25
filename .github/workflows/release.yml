@@ -15,7 +15,7 @@ jobs:
     name: Linux tarball
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Stamp Cargo.toml's package version from the tag (v1.2.3 -> 1.2.3).
       - name: Stamp version from tag
@@ -54,7 +54,7 @@ jobs:
           cp LICENSE "$PKG/"
           tar czf "$PKG.tar.gz" "$PKG"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: streamcast-linux-x86_64.tar.gz
           path: streamcast-*-linux-x86_64.tar.gz
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Full history: versionCode = commit count (monotonic along the branch).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -76,13 +76,13 @@ jobs:
           sed -i "s/versionName = \".*\"/versionName = \"$V\"/" android/app/build.gradle.kts
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Install Android SDK packages (NDK 27)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973"
 
@@ -105,14 +105,22 @@ jobs:
 
       - name: Build native libraries
         env:
+          # Pin both variables: the runner presets ANDROID_NDK_ROOT
+          # to its own preinstalled NDK, which otherwise mismatches
+          # ANDROID_NDK_HOME (cargo-ndk warning).
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
         run: >-
           cargo ndk -t arm64-v8a -t armeabi-v7a
           -o android/app/src/main/jniLibs
           build --lib --release --no-default-features --features android
 
+      # cache-read-only: false — see ci.yml (tag runs are also
+      # non-default-branch, so the cache would never be saved).
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
 
       # Debug-signed on purpose for pre-releases: installable with zero
       # keystore setup. Switch to a secrets-backed release signing for 1.0.0.
@@ -125,7 +133,7 @@ jobs:
           V="${GITHUB_REF_NAME#v}"
           cp android/app/build/outputs/apk/debug/app-debug.apk "streamcast-$V.apk"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: streamcast-android.apk
           path: streamcast-*.apk
@@ -135,9 +143,9 @@ jobs:
     needs: [linux, android]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
@@ -157,7 +165,7 @@ jobs:
           ls -l
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body_path: release-notes.md
           files: artifacts/*
