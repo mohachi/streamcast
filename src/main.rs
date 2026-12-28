@@ -1,5 +1,5 @@
 //! streamcast binary entry point.
-//! Default: Iced GUI (feature `gui`). `--headless`: server only, useful
+//! Default: egui GUI (feature `gui`). `--headless`: server only, useful
 //! for testing, services, and machines without a display.
 //!
 //! Settings come from `config.toml` (if present) with CLI flags
@@ -13,8 +13,17 @@ use streamcast::runtime::PipelineOpts;
 #[cfg(feature = "gui")]
 mod gui;
 
+const LICENSE_TEXT: &str = include_str!("../LICENSE");
+const THIRD_PARTY_TEXT: &str = include_str!("../THIRD_PARTY_LICENSES");
+
 #[derive(Parser, Debug)]
-#[command(name = "streamcast", about = "LAN screen streaming to browser viewers")]
+#[command(
+    name = "streamcast",
+    version,
+    about = "LAN screen streaming to browser viewers and native apps",
+    long_about = "LAN screen streaming to browser viewers and native streamcast apps — no cloud, no internet needed.\n\nstreamcast is developed by Mohachi and released under the MIT license. Viewers need only a browser; native apps discover streams automatically on the LAN.",
+    after_help = "License: MIT (streamcast contributors). Run with --license for the full text, --credits for third-party dependency licenses."
+)]
 struct Args {
     /// Run without the GUI (server + pipeline only).
     #[arg(long)]
@@ -55,6 +64,12 @@ struct Args {
     /// Custom geometry overrides (headless): video bitrate, kbps.
     #[arg(long)]
     bitrate_kbps: Option<u32>,
+    /// Print the MIT license text and exit.
+    #[arg(long)]
+    license: bool,
+    /// Print third-party dependency licenses and exit.
+    #[arg(long)]
+    credits: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -73,6 +88,16 @@ fn main() -> anyhow::Result<()> {
     }
 
     let args = Args::parse();
+
+    // License/credits corners: print and exit before any server/GUI.
+    if args.license {
+        print!("{LICENSE_TEXT}");
+        return Ok(());
+    }
+    if args.credits {
+        print!("{THIRD_PARTY_TEXT}");
+        return Ok(());
+    }
 
     // Base settings from config.toml (defaults when absent), CLI wins.
     let (mut settings, note) = Settings::load(SETTINGS_PATH);

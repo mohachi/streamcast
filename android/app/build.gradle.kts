@@ -52,6 +52,24 @@ android {
     }
 }
 
+// License texts have a single source of truth at the repo root
+// (LICENSE + generated THIRD_PARTY_LICENSES). Copy them into
+// generated assets at build time (original filenames kept); the
+// About screen reads them via assets.open("LICENSE" /
+// "THIRD_PARTY_LICENSES").
+val copyLicenseNotices by tasks.registering(Copy::class) {
+    from(
+        projectDir.resolve("../../LICENSE"),
+        projectDir.resolve("../../THIRD_PARTY_LICENSES"),
+    )
+    into(layout.buildDirectory.dir("generated/licenseAssets"))
+}
+android.sourceSets.getByName("main").assets.srcDir(
+    layout.buildDirectory.dir("generated/licenseAssets").get().asFile
+)
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }
+    .configureEach { dependsOn(copyLicenseNotices) }
+
 dependencies {
     // No AndroidX dependencies: the shell uses platform views only.
 }

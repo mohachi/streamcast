@@ -8,6 +8,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -17,6 +18,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -116,6 +118,11 @@ class MainActivity : Activity() {
     private lateinit var bottomBar: LinearLayout
     private lateinit var fsBtn: TextView
     private lateinit var fab: TextView
+
+    // ---------- about overlay ----------
+    private lateinit var aboutRoot: FrameLayout
+    private lateinit var aboutContent: LinearLayout
+    private var aboutOpen = false
     /** Fullscreen = video only, landscape, system bars hidden. */
     private var fullscreen = false
     private var prevOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -192,7 +199,9 @@ class MainActivity : Activity() {
 
     @Deprecated("Platform back: leave fullscreen, then close the viewer, then leave.")
     override fun onBackPressed() {
-        if (fullscreen) {
+        if (aboutOpen) {
+            hideAbout()
+        } else if (fullscreen) {
             toggleFullscreen()
         } else if (::viewerRoot.isInitialized && viewerRoot.visibility == View.VISIBLE) {
             stopReceiving()
@@ -283,6 +292,12 @@ class MainActivity : Activity() {
         appBar.addView(tv("streamcast", 17f, COL_TEXT, true).apply { setPadding(dp(9), 0, 0, 0) })
         appBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         appBar.addView(tv(core.lanIp(), 10f, COL_MUTED))
+        // About (license & credits), mirroring the desktop brand bar.
+        appBar.addView(tv("About", 10.5f, COL_MUTED).apply {
+            setPadding(dp(10), dp(6), dp(2), dp(6))
+            isClickable = true
+            setOnClickListener { showAbout() }
+        })
         homeRoot.addView(appBar)
 
         // Scrollable content.
@@ -465,6 +480,41 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply { gravity = Gravity.BOTTOM })
 
+        // ---------- about overlay (license & credits) ----------
+        aboutRoot = FrameLayout(this).apply {
+            setBackgroundColor(COL_BG)
+            visibility = View.GONE
+        }
+        val aboutCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+        }
+        val aboutBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        aboutBar.addView(tv("About streamcast", 17f, COL_TEXT, true))
+        aboutBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        aboutBar.addView(tv("Close", 11f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = rounded(COL_ACCENT, 9)
+            setOnClickListener { hideAbout() }
+        })
+        aboutCol.addView(aboutBar)
+        val aboutScroll = ScrollView(this)
+        aboutContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, dp(16))
+        }
+        aboutScroll.addView(aboutContent)
+        aboutCol.addView(aboutScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        aboutRoot.addView(aboutCol, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        root.addView(aboutRoot, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
         return root
     }
 
@@ -485,6 +535,78 @@ class MainActivity : Activity() {
                 youSub.text = core.advertisedName()
             }
         }
+    }
+
+    // ===================================================================
+    // About (license & credits)
+    // Texts are copied from the repo root into generated assets by
+    // the copyLicenseNotices Gradle task (see build.gradle.kts).
+    // ===================================================================
+
+    private fun showAbout() {
+        aboutContent.removeAllViews()
+        @Suppress("DEPRECATION")
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (e: Exception) {
+            null
+        }
+        aboutContent.addView(tv("streamcast", 18f, COL_TEXT, true))
+        if (!version.isNullOrEmpty()) {
+            aboutContent.addView(tv("Version $version", 11f, COL_MUTED))
+        }
+        aboutContent.addView(tv(
+            "LAN screen streaming to browsers and native streamcast apps — no cloud, no internet needed.",
+            12f, COL_TEXT).apply { setPadding(0, dp(8), 0, 0) })
+        aboutContent.addView(tv("© 2026 Mohachi", 11.5f, COL_MUTED).apply {
+            setPadding(0, dp(4), 0, 0)
+        })
+        aboutContent.addView(tv("github.com/mohachi/streamcast", 11.5f, COL_ACCENT).apply {
+            paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+            isClickable = true
+            setPadding(0, dp(4), 0, 0)
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://github.com/mohachi/streamcast")))
+                } catch (e: Exception) {
+                    Log.w(TAG, "no browser to open repository link", e)
+                }
+            }
+        })
+        fun section(title: String) {
+            aboutContent.addView(tv(title, 13f, COL_TEXT, true).apply {
+                setPadding(0, dp(16), 0, dp(6))
+            })
+        }
+        fun mono(text: String): TextView = tv(text, 10f, COL_TEXT, false).apply {
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(2), 0, dp(2), 0)
+        }
+        section("License (MIT)")
+        aboutContent.addView(mono(readAsset("LICENSE")))
+        section("Credits & third-party licenses")
+        aboutContent.addView(tv(
+            "This Android build does not link libx264 or libopus — video uses the " +
+                "platform MediaCodec encoder/decoder. The list below is streamcast's " +
+                "full Rust dependency graph (a superset of what this build links).",
+            11f, COL_MUTED).apply { setPadding(dp(2), 0, dp(2), dp(6)) })
+        aboutContent.addView(mono(readAsset("THIRD_PARTY_LICENSES")))
+        aboutRoot.visibility = View.VISIBLE
+        aboutOpen = true
+    }
+
+    private fun hideAbout() {
+        if (::aboutRoot.isInitialized) aboutRoot.visibility = View.GONE
+        aboutOpen = false
+    }
+
+    private fun readAsset(name: String): String = try {
+        assets.open(name).bufferedReader().use { it.readText() }
+    } catch (e: Exception) {
+        Log.w(TAG, "could not read asset $name", e)
+        ""
     }
 
     // ===================================================================

@@ -5,7 +5,7 @@ crate-type = ["rlib", "cdylib"]
 name = "streamcast"
 version = "0.1.0"
 edition = "2021"
-description = "LAN screen streaming to browser viewers (Rust/Iced host, WebRTC planned)"
+description = "LAN screen streaming to browsers and native apps (Rust egui host, WebRTC)"
 license = "MIT"
 
 [dependencies]

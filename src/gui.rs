@@ -39,6 +39,9 @@ const FFMPEG_VF: &str =
 // Design tokens (mirror ui-mockups: dark, one accent, red LIVE)
 // ---------------------------------------------------------------------------
 
+const LICENSE_TEXT: &str = include_str!("../LICENSE");
+const THIRD_PARTY_TEXT: &str = include_str!("../THIRD_PARTY_LICENSES");
+
 const BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x11, 0x16);
 const PANEL: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1C, 0x23);
 const RAISED: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x24, 0x2D);
@@ -520,6 +523,8 @@ pub struct App {
     ended: Option<String>,
     own_name: String,
     lan_ip: String,
+    /// About (license & credits) modal window visible.
+    show_about: bool,
 }
 
 impl App {
@@ -556,6 +561,7 @@ impl App {
             tiles: Vec::new(),
             own_name,
             lan_ip,
+            show_about: false,
         }
     }
 
@@ -861,7 +867,7 @@ impl App {
 
     // ---------- UI sections ----------
 
-    fn brand_bar(&self, ui: &mut egui::Ui) {
+    fn brand_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             egui::Frame::NONE
                 .fill(ACCENT)
@@ -878,6 +884,15 @@ impl App {
                     ui.label(egui::RichText::new("idle").color(MUTED).small());
                 }
                 ui.label(egui::RichText::new(&self.lan_ip).color(MUTED).small());
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new("About").color(MUTED).small())
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.show_about = true;
+                }
             });
         });
     }
@@ -1285,7 +1300,62 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 self.viewer(ui);
             });
+
+        // About (license & credits) modal.
+        let mut show_about = self.show_about;
+        if show_about {
+            egui::Window::new("About streamcast")
+                .open(&mut show_about)
+                .resizable(true)
+                .default_width(560.0)
+                .show(ctx, about_content);
+        }
+        self.show_about = show_about;
     }
+}
+
+/// License & credits content for the About window (brand-bar button).
+fn about_content(ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("streamcast").strong().size(18.0));
+    ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(MUTED));
+    ui.add_space(4.0);
+    ui.label("LAN screen streaming to browsers and native streamcast apps — no cloud, no internet needed.");
+    ui.label("© 2026 Mohachi");
+    ui.hyperlink_to(
+        "github.com/mohachi/streamcast",
+        "https://github.com/mohachi/streamcast",
+    );
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new("License (MIT)")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(170.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(LICENSE_TEXT).monospace().small())
+                            .selectable(true),
+                    );
+                });
+        });
+    egui::CollapsingHeader::new("Credits & third-party licenses")
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(THIRD_PARTY_TEXT).monospace().small())
+                            .selectable(true),
+                    );
+                });
+        });
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new("streamcast is MIT licensed. libx264 is GPLv2 — see Credits above.")
+            .small()
+            .color(MUTED),
+    );
 }
 
 /// Window/taskbar icon from the bundled app artwork (512px PNG).
