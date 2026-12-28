@@ -25,8 +25,6 @@ toml = "0.8"
 # Real screen capture (xcap). Optional so headless/CI builds work
 # without a display server; synthetic source is always available.
 scrap = { version = "0.5", optional = true }
-ashpd = { version = "*", features = ["tokio", "screencast"], optional = true }
-pipewire = { version = "*", optional = true }
 webrtc = { version = "*", optional = true }
 x264-sys = { version = "*", optional = true }
 jni = { version = "0.21", optional = true }
@@ -37,6 +35,14 @@ rtc = { version = "=0.21.4", optional = true }
 eframe = { version = "0.32", optional = true, features = ["wgpu"] }
 socket2 = { version = "0.6.7", optional = true }
 mdns-sd = { version = "0.23.1", optional = true }
+
+# Linux-only screen capture (xdg-desktop-portal + PipeWire have no
+# Windows equivalent; the wayland module referencing these crates is
+# cfg-gated to Linux in lib.rs/source.rs, so the capture-wayland
+# feature is a no-op on other platforms).
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "*", features = ["tokio", "screencast"], optional = true }
+pipewire = { version = "*", optional = true }
 
 [features]
 default = ["gui", "capture-xcap", "capture-wayland", "webrtc", "x264", "multicast"]

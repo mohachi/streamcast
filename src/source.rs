@@ -235,7 +235,7 @@ pub fn make_source(
     kind: SourceKind,
     fallback_w: u32,
     fallback_h: u32,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     show_cursor: bool,
 ) -> (Box<dyn FrameSource>, Option<String>) {
     match kind {
@@ -250,13 +250,14 @@ pub fn make_source(
             //  2. X11: scrap.
             //  3. Synthetic pattern (always works) with an explanatory note.
             let mut problems: Vec<String> = Vec::new();
+            #[cfg(all(feature = "capture-wayland", target_os = "linux"))]
             let in_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-            #[allow(unused_mut, unused_assignments)]
+            #[allow(unused_mut, unused_assignments, unused_variables)]
             let mut wayland_failed = false;
 
-            #[cfg(feature = "capture-wayland")]
+            #[cfg(all(feature = "capture-wayland", target_os = "linux"))]
             if in_wayland {
-                match crate::wayland::WaylandSource::new(cancel, show_cursor) {
+                match crate::wayland::WaylandSource::new(_cancel, show_cursor) {
                     Ok(s) => return (Box::new(s), None),
                     Err(e) => {
                         tracing::warn!("Wayland capture unavailable: {e}");
@@ -290,7 +291,10 @@ pub fn make_source(
                 }
             }
 
-            #[cfg(not(any(feature = "capture-wayland", feature = "capture-xcap")))]
+            #[cfg(not(any(
+                all(feature = "capture-wayland", target_os = "linux"),
+                feature = "capture-xcap"
+            )))]
             problems.push("built without any real capture backend".into());
 
             let reason = if problems.is_empty() {

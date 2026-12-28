@@ -29,7 +29,7 @@ pub mod signaling;
 pub mod source;
 pub mod stats;
 pub mod viewer;
-#[cfg(feature = "capture-wayland")]
+#[cfg(all(feature = "capture-wayland", target_os = "linux"))]
 pub mod wayland;
 #[cfg(feature = "webrtc")]
 pub mod webrtc_hub;
