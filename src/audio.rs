@@ -46,7 +46,8 @@ enum OpusEncoderRaw {}
 enum OpusDecoderRaw {}
 
 #[cfg(not(target_os = "android"))]
-#[link(name = "opus")]
+#[cfg_attr(target_os = "windows", link(name = "opus", kind = "static"))]
+#[cfg_attr(not(target_os = "windows"), link(name = "opus"))]
 unsafe extern "C" {
     fn opus_encoder_create(
         fs: i32,
