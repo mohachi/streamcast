@@ -134,14 +134,26 @@ jobs:
     # from Linux), x264/opus MSVC linking via vcpkg, egui/wgpu.
     name: Windows (fmt/clippy/test/build)
     runs-on: windows-latest
+    # x264-sys (via system-deps) probes pkg-config on Windows and parses
+    # the reported version (0.165.x -> x264_encoder_open_165), so the
+    # manual SYSTEM_DEPS_* mode (which reports an empty version) cannot
+    # work. vcpkg ships both pkgconf and x264.pc; point PKG_CONFIG /
+    # PKG_CONFIG_PATH at them. X264_LIB_DIR is ignored by system-deps.
+    # RUSTFLAGS -L is for opus (#[link(name = "opus")] in src/audio.rs
+    # has no build script to emit a link-search flag).
+    env:
+      PKG_CONFIG: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\tools\pkgconf\pkgconf.exe
+      PKG_CONFIG_PATH: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib\pkgconfig
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUSTFLAGS: -L native=${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
     steps:
       - uses: actions/checkout@v5
 
       - name: Install NASM (x264-sys assembler)
         run: choco install nasm -y
 
-      - name: Install vcpkg libraries (x264, opus static)
-        run: vcpkg install x264:x64-windows-static opus:x64-windows-static --triplet x64-windows-static
+      - name: Install vcpkg libraries (x264, opus, pkgconf static)
+        run: vcpkg install x264:x64-windows-static opus:x64-windows-static pkgconf:x64-windows-static --triplet x64-windows-static
 
       - name: Install Rust (fmt + clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -158,27 +170,12 @@ jobs:
 
       # Warn-only, same policy as the Linux job.
       - name: Clippy
-        env:
-          X264_LIB_DIR: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
-          X264_INCLUDE_DIR: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\include
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
-          RUSTFLAGS: -L native=${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
         run: cargo clippy --all-targets --release
 
       - name: Test
-        env:
-          X264_LIB_DIR: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
-          X264_INCLUDE_DIR: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\include
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
-          RUSTFLAGS: -L native=${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
         run: cargo test --release
 
       - name: Build release binary
-        env:
-          X264_LIB_DIR: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
-          X264_INCLUDE_DIR: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\include
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
-          RUSTFLAGS: -L native=${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
         run: cargo build --release --bin streamcast
 
       - uses: actions/upload-artifact@v6

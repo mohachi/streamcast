@@ -137,9 +137,24 @@ async fn ws_viewer_gets_hello_pong_and_real_jpeg_frames() {
     assert_eq!(&frame[0..2], &[0xFF, 0xD8], "JPEG SOI");
     assert!(frame.len() > 1000, "frame too small: {}B", frame.len());
 
-    // Server saw the viewer and encoded frames.
-    assert!(h.stats.snapshot().viewers >= 1, "viewer counted");
-    assert!(h.stats.snapshot().frames_encoded >= 1);
+    // Server saw the viewer and encoded frames. The JPEG above comes
+    // from the per-viewer path; the x264 frames_encoded counter runs
+    // on the pipeline thread and can lag the received frame by a tick
+    // under load, so poll briefly instead of asserting immediately.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = h.stats.snapshot();
+        if snap.viewers >= 1 && snap.frames_encoded >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "counters did not advance within 5s: viewers={} frames_encoded={}",
+            snap.viewers,
+            snap.frames_encoded
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

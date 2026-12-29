@@ -841,7 +841,16 @@ mod tests {
             }
             Err(e) => panic!("no frame from pipeline within 2s: {e}"),
         }
-        assert!(stats.snapshot().frames_encoded >= 1);
+        // frames_encoded ticks on the pipeline thread and can lag the
+        // first received frame; poll briefly instead of asserting raw.
+        let enc_deadline = Instant::now() + StdDuration::from_secs(5);
+        while stats.snapshot().frames_encoded < 1 {
+            assert!(
+                Instant::now() < enc_deadline,
+                "frames_encoded did not advance within 5s"
+            );
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
         drop(handle); // detach: must return immediately, thread stops async
         let deadline = Instant::now() + StdDuration::from_secs(3);
         while stats.snapshot().running {
