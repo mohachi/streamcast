@@ -680,7 +680,13 @@ impl WebrtcHub {
                 .with_interceptor_registry(registry)
                 .with_handler(handler)
                 .with_runtime(Arc::clone(&self.runtime))
-                .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+                // Wildcard expansion skips loopback interfaces, so bind
+                // 127.0.0.1 explicitly: same-host viewers (browser on this
+                // machine, tests) need a loopback candidate pair, and
+                // Windows rejects cross pairs (LAN socket -> 127 dest and
+                // vice versa) under its strong-host model. Remote viewers
+                // simply ignore the unreachable loopback candidate.
+                .with_udp_addrs(vec!["0.0.0.0:0".to_string(), "127.0.0.1:0".to_string()])
                 .build()
                 .await
                 .map_err(|e| format!("build pc: {e}"))?,
