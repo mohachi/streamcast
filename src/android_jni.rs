@@ -67,7 +67,7 @@ pub extern "system" fn Java_app_streamcast_Core_nativeDestroy<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeLanIp<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     _ptr: jlong,
 ) -> JString<'local> {
@@ -77,7 +77,7 @@ pub extern "system" fn Java_app_streamcast_Core_nativeLanIp<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeInstanceId<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     ptr: jlong,
 ) -> JString<'local> {
@@ -87,7 +87,7 @@ pub extern "system" fn Java_app_streamcast_Core_nativeInstanceId<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeAdvertisedName<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     ptr: jlong,
 ) -> JString<'local> {
@@ -98,7 +98,7 @@ pub extern "system" fn Java_app_streamcast_Core_nativeAdvertisedName<'local>(
 /// Returns "group:port" for a fresh multicast destination.
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeAllocMulticast<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     _ptr: jlong,
 ) -> JString<'local> {
@@ -243,7 +243,7 @@ pub extern "system" fn Java_app_streamcast_Core_nativeStartDiscovery<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativePollDiscovery<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     ptr: jlong,
 ) -> JString<'local> {
@@ -308,7 +308,7 @@ pub extern "system" fn Java_app_streamcast_Core_nativeNextUnit<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeTakeUnitBytes<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     ptr: jlong,
 ) -> JByteArray<'local> {
@@ -319,7 +319,7 @@ pub extern "system" fn Java_app_streamcast_Core_nativeTakeUnitBytes<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeStats<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     ptr: jlong,
 ) -> JString<'local> {
