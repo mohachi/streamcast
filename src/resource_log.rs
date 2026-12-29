@@ -158,7 +158,7 @@ fn summarize(samples: &[Sample]) -> String {
             cpu_max = Some((pct, b.wall));
         }
     }
-    let cpu_avg = (cpu_span > 0.0).then(|| cpu_total / cpu_span * 100.0);
+    let cpu_avg = (cpu_span > 0.0).then_some(cpu_total / cpu_span * 100.0);
 
     // Memory: per-sample values.
     let mut mem_min: Option<(u64, SystemTime)> = None;
@@ -175,6 +175,7 @@ fn summarize(samples: &[Sample]) -> String {
             mem_max = Some((m, s.wall));
         }
     }
+    // Not `then_some`: eager evaluation would divide by zero.
     let mem_avg = (mem_count > 0).then(|| (mem_sum / u128::from(mem_count)) as u64);
 
     let cpu = match (cpu_min, cpu_max, cpu_avg) {
@@ -302,10 +303,12 @@ fn read_counters() -> (Option<f64>, Option<u64>) {
             FILETIME::default(),
         );
         let cpu = (GetProcessTimes(proc, &mut boot, &mut exit, &mut kernel, &mut user) != 0)
-            .then(|| filetime_secs(kernel) + filetime_secs(user));
+            .then_some(filetime_secs(kernel) + filetime_secs(user));
 
-        let mut counters = PROCESS_MEMORY_COUNTERS::default();
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
         let mem = (GetProcessMemoryInfo(proc, &mut counters, counters.cb) != 0)
             .then_some(counters.WorkingSetSize as u64);
         (cpu, mem)
