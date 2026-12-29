@@ -1,0 +1,16 @@
+# Pinned Rust toolchain — single source of truth for local dev.
+# CI pins the same version via dtolnay/rust-toolchain@1.101.0 refs in
+# .github/workflows/{ci,release}.yml (that action selects the
+# toolchain by @rev, it does not read this file).
+#
+# To bump: update `channel` here, every `@1.101.0` ref in the two
+# workflows, and `rust-version` in Cargo.toml together, then run
+# fmt + strict clippy + full tests + xwin/Android checks and fix
+# any new lints in the same change. Cadence: per new stable minor
+# (or quarterly). Targets are intentionally not listed — they are
+# job-specific in CI; locally add as needed, e.g.
+# `rustup target add x86_64-pc-windows-msvc aarch64-linux-android`.
+
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]

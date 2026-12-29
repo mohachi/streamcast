@@ -35,7 +35,7 @@ jobs:
             libxkbcommon-dev libwayland-dev libopus-dev libclang-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -89,7 +89,7 @@ jobs:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973"
 
       - name: Install Rust (Android targets)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 

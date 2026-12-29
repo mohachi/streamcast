@@ -5,6 +5,7 @@ crate-type = ["rlib", "cdylib"]
 name = "streamcast"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.101.0"
 description = "LAN screen streaming to browsers and native apps (Rust egui host, WebRTC)"
 license = "MIT"
 
