@@ -140,13 +140,13 @@ pub extern "system" fn Java_app_streamcast_Core_nativeStartPublish<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeFeedAu<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     ptr: jlong,
     data: JByteArray,
     ts_ms: jlong,
 ) {
-    let bytes = bytes_in(&mut env, &data);
+    let bytes = bytes_in(&env, &data);
     if !bytes.is_empty() {
         core_from(ptr).feed_video_au(&bytes, ts_ms);
     }
@@ -154,13 +154,13 @@ pub extern "system" fn Java_app_streamcast_Core_nativeFeedAu<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_app_streamcast_Core_nativeFeedOpus<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _this: JObject,
     ptr: jlong,
     data: JByteArray,
     ts_ms: jlong,
 ) {
-    let bytes = bytes_in(&mut env, &data);
+    let bytes = bytes_in(&env, &data);
     if !bytes.is_empty() {
         core_from(ptr).feed_audio_opus(&bytes, ts_ms);
     }
