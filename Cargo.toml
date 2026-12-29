@@ -44,6 +44,14 @@ mdns-sd = { version = "0.23.1", optional = true }
 ashpd = { version = "*", features = ["tokio", "screencast"], optional = true }
 pipewire = { version = "*", optional = true }
 
+# Embed assets/streamcast.ico into the exe as its ICON resource, so
+# Explorer/taskbar use the brand artwork (the runtime window icon in
+# gui.rs alone only reaches the title bar). Build-host only; no-op
+# elsewhere. Native windows-latest CI has rc.exe; cross-checks from
+# Linux never compile this dep (host cfg), the icon lands in CI/release.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [features]
 default = ["gui", "capture-xcap", "capture-wayland", "webrtc", "x264", "multicast"]
 gui = ["dep:eframe"]
