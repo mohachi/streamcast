@@ -41,6 +41,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo build --release --bin streamcast
 
       - name: Package tarball
@@ -110,6 +112,7 @@ jobs:
           # ANDROID_NDK_HOME (cargo-ndk warning).
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
           ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          RUSTFLAGS: -D warnings
         run: >-
           cargo ndk -t arm64-v8a -t armeabi-v7a
           -o android/app/src/main/jniLibs

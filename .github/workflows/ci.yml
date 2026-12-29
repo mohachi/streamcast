@@ -20,6 +20,9 @@ jobs:
   rust:
     name: Rust (fmt/clippy/test/build)
     runs-on: ubuntu-latest
+    # Warnings are errors: any rustc warning fails the job.
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v5
 
@@ -49,9 +52,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      # Warn-only for now: warnings stay visible but do not fail the build.
+      # Warnings are errors (rust job env + clippy -D warnings).
       - name: Clippy
-        run: cargo clippy --all-targets --release
+        run: cargo clippy --all-targets --release -- -D warnings
 
       - name: Test
         run: xvfb-run -a cargo test --release
@@ -105,6 +108,7 @@ jobs:
           # ANDROID_NDK_HOME (cargo-ndk warning).
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
           ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          RUSTFLAGS: -D warnings
         run: >-
           cargo ndk -t arm64-v8a -t armeabi-v7a
           -o android/app/src/main/jniLibs
@@ -166,7 +170,7 @@ jobs:
           if (-not $pkgconf -or -not $pc) { throw "pkgconf/x264.pc not found under $root\installed\x64-windows-static" }
           "PKG_CONFIG=$($pkgconf.FullName)" >> $env:GITHUB_ENV
           "PKG_CONFIG_PATH=$($pc.DirectoryName)" >> $env:GITHUB_ENV
-          "RUSTFLAGS=-L native=$root\installed\x64-windows-static\lib" >> $env:GITHUB_ENV
+          "RUSTFLAGS=-D warnings -L native=$root\installed\x64-windows-static\lib" >> $env:GITHUB_ENV
           if (Test-Path "C:\Program Files\LLVM\bin\libclang.dll") {
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
           } elseif ($vc = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\*\bin\libclang.dll" -ErrorAction SilentlyContinue | Select-Object -First 1) {
@@ -186,9 +190,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      # Warn-only, same policy as the Linux job.
+      # Warnings are errors (via GITHUB_ENV + clippy -D warnings; the
+      # linker-messages lint ignores -D warnings, so the benign LNK4098
+      # static-CRT note from vcpkg libraries stays a note, not a failure).
       - name: Clippy
-        run: cargo clippy --all-targets --release
+        run: cargo clippy --all-targets --release -- -D warnings
 
       - name: Test
         run: cargo test --release
