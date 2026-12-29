@@ -3,7 +3,6 @@
 //! VP8/H.264 behind this same boundary (`encode_frame`).
 
 use crate::pipeline::{scaled_dims, Frame};
-use image::DynamicImage;
 use std::io::Cursor;
 
 #[derive(Debug)]
@@ -31,6 +30,13 @@ impl From<image::ImageError> for EncodeError {
 /// Resize `frame` to fit inside `box_w`×`box_h` (aspect preserved,
 /// never upscaled). Returns the frame unchanged (cloned metadata aside)
 /// when it already fits.
+///
+/// The downscale path is a direct area-average over the source
+/// pixels: it reads `frame.rgba` in place instead of cloning the
+/// full frame into a `DynamicImage` and running the generic
+/// Triangle filter (at 1080p that clone+filter cost dominated the
+/// pipeline on small CPUs). Screen content downscales cleanly with
+/// box averaging.
 pub fn resize_to_fit(frame: &Frame, box_w: u32, box_h: u32) -> Frame {
     let (tw, th) = scaled_dims(frame.width, frame.height, box_w, box_h);
     if tw == frame.width && th == frame.height {
@@ -39,18 +45,60 @@ pub fn resize_to_fit(frame: &Frame, box_w: u32, box_h: u32) -> Frame {
             ..frame.clone()
         };
     }
-    let img = DynamicImage::ImageRgba8(
-        image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
-            .expect("frame buffers are validated at construction"),
-    );
-    let resized = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
-    let rgba = resized.into_rgba8();
     Frame {
         width: tw,
         height: th,
-        rgba: rgba.into_raw(),
+        rgba: area_downscale_rgba(&frame.rgba, frame.width, frame.height, tw, th),
         captured_at: frame.captured_at,
     }
+}
+
+/// Area-average downscale of a packed RGBA buffer. Each output
+/// pixel averages the source rectangle it covers, weighted by
+/// overlap area. Total work is O(source pixels).
+fn area_downscale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let mut out = vec![0u8; dw * dh * 4];
+    let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| (a1.min(b1) - a0.max(b0)).max(0.0);
+    for dy in 0..dh {
+        let y0 = dy as f64 * sh as f64 / dh as f64;
+        let y1 = (dy + 1) as f64 * sh as f64 / dh as f64;
+        let sy_lo = y0.floor() as usize;
+        let sy_hi = (y1.ceil() as usize).min(sh);
+        for dx in 0..dw {
+            let x0 = dx as f64 * sw as f64 / dw as f64;
+            let x1 = (dx + 1) as f64 * sw as f64 / dw as f64;
+            let sx_lo = x0.floor() as usize;
+            let sx_hi = (x1.ceil() as usize).min(sw);
+            let (mut acc, mut wsum) = ([0f64; 4], 0f64);
+            for sy in sy_lo..sy_hi {
+                let wy = overlap(y0, y1, sy as f64, sy as f64 + 1.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = &src[sy * sw * 4..(sy + 1) * sw * 4];
+                for sx in sx_lo..sx_hi {
+                    let wx = overlap(x0, x1, sx as f64, sx as f64 + 1.0);
+                    let w = wx * wy;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let px = &row[sx * 4..sx * 4 + 4];
+                    for (a, &v) in acc.iter_mut().zip(px.iter()) {
+                        *a += v as f64 * w;
+                    }
+                    wsum += w;
+                }
+            }
+            if wsum > 0.0 {
+                let at = (dy * dw + dx) * 4;
+                for (i, a) in acc.iter().enumerate() {
+                    out[at + i] = (a / wsum).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// JPEG-encode an RGBA frame. `quality` is 1..=100 (higher = bigger/slower).

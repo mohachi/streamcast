@@ -314,6 +314,14 @@ pub fn spawn_pipeline(
             let mut since_step: u64 = 0;
             let mut frame_no: u64 = 0;
             let mut prev_cap: Option<Instant> = None;
+            // Per-stage cost accumulators for the sampled debug log
+            // (averaged over the last 60 frames at emit time).
+            let mut capture_total = Duration::ZERO;
+            let mut resize_total = Duration::ZERO;
+            let mut jpeg_total = Duration::ZERO;
+            let mut h264_total = Duration::ZERO;
+            let mut encode_total = Duration::ZERO;
+            let mut sample_frames: u64 = 0;
             // Per-AU encoder timestamps of the last published AU per
             // tier: an AU's RTP duration is the spacing between
             // successive AUs' capture times. (The old code reused the
@@ -354,8 +362,11 @@ pub fn spawn_pipeline(
                 // at wall rate. (Measured: egui repainting on the
                 // captured workspace masked this completely.)
                 let mut is_duplicate = false;
-                match source.next_frame_timeout(interval) {
+                let capture_start = Instant::now();
+                let fetched = source.next_frame_timeout(interval);
+                match fetched {
                     Some(frame) => {
+                        capture_total += capture_start.elapsed();
                         failures = 0;
                         stats.inc_captured();
                         last_frame = Some(frame.clone());
@@ -437,9 +448,14 @@ pub fn spawn_pipeline(
                             // GPU from the full capture frame.
                             let mut resized: Option<Arc<Frame>> = None;
                             let jpeg_ok = if need_jpeg {
+                                let resize_start = Instant::now();
                                 let r = Arc::new(resize_to_fit(&frame, box_w, box_h));
+                                resize_total += resize_start.elapsed();
                                 resized = Some(Arc::clone(&r));
-                                match jpeg_encode(&r, preset.jpeg_quality) {
+                                let jpeg_start = Instant::now();
+                                let encoded = jpeg_encode(&r, preset.jpeg_quality);
+                                jpeg_total += jpeg_start.elapsed();
+                                match encoded {
                                     Ok(bytes) => {
                                         let len = bytes.len();
                                         state.publish(bytes);
@@ -529,17 +545,22 @@ pub fn spawn_pipeline(
                                                     &frame.rgba
                                                 } else {
                                                     if resized.is_none() {
+                                                        let resize_start = Instant::now();
                                                         resized = Some(Arc::new(resize_to_fit(
                                                             &frame, box_w, box_h,
                                                         )));
+                                                        resize_total += resize_start.elapsed();
                                                     }
                                                     &resized.as_ref().unwrap().rgba
                                                 };
-                                                match enc.encode(
+                                                let h264_start = Instant::now();
+                                                let encoded = enc.encode(
                                                     src_rgba,
                                                     force,
                                                     frame.captured_at,
-                                                ) {
+                                                );
+                                                h264_total += h264_start.elapsed();
+                                                match encoded {
                                                     Ok(aus) => {
                                                         if !need_jpeg {
                                                             let total: usize =
@@ -599,21 +620,27 @@ pub fn spawn_pipeline(
                                                 let low_resized: Option<Frame> = if enc.is_vaapi() {
                                                     None // GPU scales from full frame
                                                 } else {
-                                                    Some(resize_to_fit(
+                                                    let resize_start = Instant::now();
+                                                    let f = resize_to_fit(
                                                         &frame,
                                                         PipelineOpts::low_box(box_w, box_h).0,
                                                         PipelineOpts::low_box(box_w, box_h).1,
-                                                    ))
+                                                    );
+                                                    resize_total += resize_start.elapsed();
+                                                    Some(f)
                                                 };
                                                 let src_rgba: &[u8] = match &low_resized {
                                                     Some(f) => &f.rgba,
                                                     None => &frame.rgba,
                                                 };
-                                                match enc.encode(
+                                                let h264_start = Instant::now();
+                                                let encoded = enc.encode(
                                                     src_rgba,
                                                     force,
                                                     frame.captured_at,
-                                                ) {
+                                                );
+                                                h264_total += h264_start.elapsed();
+                                                match encoded {
                                                     Ok(aus) => {
                                                         for (ts, au) in aus {
                                                             let au_dur = rtp_duration(
@@ -634,14 +661,35 @@ pub fn spawn_pipeline(
                                             }
                                         }
                                     }
-                                    stats.record_latency(enc_start.elapsed(), frame.captured_at.elapsed());
+                                    let encode_elapsed = enc_start.elapsed();
+                                    stats.record_latency(encode_elapsed, frame.captured_at.elapsed());
+                                    encode_total += encode_elapsed;
+                                    sample_frames += 1;
                                     frame_no += 1;
                                     if frame_no.is_multiple_of(60) {
+                                        // Stage averages over the last 60
+                                        // frames: capture_ms = source
+                                        // acquisition (+BGRA swizzle),
+                                        // resize/jpeg/h264 = CPU stages,
+                                        // encode_ms = resize..publish total
+                                        // (the adaptive step-down signal).
+                                        let n = sample_frames.max(1) as f64;
+                                        let avg = |d: Duration| d.as_secs_f64() * 1000.0 / n;
                                         tracing::debug!(
-                                            "frame {frame_no}: encode_ms={:.1} frame_age_ms={:.1}",
-                                            enc_start.elapsed().as_secs_f64() * 1000.0,
+                                            "frame {frame_no}: capture_ms={:.1} resize_ms={:.1} jpeg_ms={:.1} h264_ms={:.1} encode_ms={:.1} frame_age_ms={:.1}",
+                                            avg(capture_total),
+                                            avg(resize_total),
+                                            avg(jpeg_total),
+                                            avg(h264_total),
+                                            avg(encode_total),
                                             frame.captured_at.elapsed().as_secs_f64() * 1000.0,
                                         );
+                                        capture_total = Duration::ZERO;
+                                        resize_total = Duration::ZERO;
+                                        jpeg_total = Duration::ZERO;
+                                        h264_total = Duration::ZERO;
+                                        encode_total = Duration::ZERO;
+                                        sample_frames = 0;
                                     }
                                     // Adaptive resolution: sustained slow
                                     // encodes shrink the box (floor 360p)
