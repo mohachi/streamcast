@@ -307,6 +307,7 @@ pub fn spawn_pipeline(
             // encoding cannot keep up with the frame interval.
             let (mut box_w, mut box_h) = (preset.width, preset.height);
             let mut since_step: u64 = 0;
+            let mut frame_no: u64 = 0;
             let mut prev_cap: Option<Instant> = None;
             // Per-AU encoder timestamps of the last published AU per
             // tier: an AU's RTP duration is the spacing between
@@ -621,6 +622,14 @@ pub fn spawn_pipeline(
                                         }
                                     }
                                     stats.record_latency(enc_start.elapsed(), frame.captured_at.elapsed());
+                                    frame_no += 1;
+                                    if frame_no.is_multiple_of(60) {
+                                        tracing::debug!(
+                                            "frame {frame_no}: encode_ms={:.1} frame_age_ms={:.1}",
+                                            enc_start.elapsed().as_secs_f64() * 1000.0,
+                                            frame.captured_at.elapsed().as_secs_f64() * 1000.0,
+                                        );
+                                    }
                                     // Adaptive resolution: sustained slow
                                     // encodes shrink the box (floor 360p)
                                     // instead of drifting seconds behind.
@@ -697,12 +706,12 @@ pub async fn run_headless(
 
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     let local = listener.local_addr()?;
-    println!(
+    tracing::info!(
         "streamcast live at {url}  (bind {local}, preset {}, source {})",
         preset.name,
         source_kind.label()
     );
-    println!("Ctrl-C to stop.");
+    tracing::info!("Ctrl-C to stop.");
 
     axum::serve(listener, crate::server::build_router(state))
         .with_graceful_shutdown(async {

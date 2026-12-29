@@ -6,6 +6,8 @@
 //! overriding individual fields; the GUI writes its choices back to
 //! the file on Start.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use clap::Parser;
 use streamcast::config::{AudioMode, EncoderKind, Preset, Settings, SourceKind, SETTINGS_PATH};
 use streamcast::runtime::PipelineOpts;
@@ -72,13 +74,85 @@ struct Args {
     credits: bool,
 }
 
-fn main() -> anyhow::Result<()> {
+/// Log file location: next to the executable (where double-click
+/// launches find it), falling back to the CWD, then the temp dir.
+pub(crate) fn log_file_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir)
+        .join("streamcast.log")
+}
+
+#[derive(Clone)]
+struct LogWriter {
+    file: Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>,
+    stderr: bool,
+}
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut n = buf.len();
+        if let Some(f) = &self.file {
+            let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
+            n = f.write(buf)?;
+        }
+        if self.stderr {
+            let _ = std::io::stderr().write_all(buf);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f) = &self.file {
+            let _ = f.lock().unwrap_or_else(|e| e.into_inner()).flush();
+        }
+        Ok(())
+    }
+}
+
+/// Initialize tracing to a log file (always) plus stderr in debug
+/// builds (or when the file cannot be opened, so logs are never lost
+/// silently). Returns the log path.
+fn init_logging() -> std::path::PathBuf {
+    use std::sync::Arc;
+    let path = log_file_path();
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 10_000_000 {
+            let _ = std::fs::rename(&path, path.with_extension("log.1"));
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()
+        .map(|f| Arc::new(std::sync::Mutex::new(f)));
+    let writer = LogWriter {
+        stderr: cfg!(debug_assertions) || file.is_none(),
+        file,
+    };
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "streamcast=info".into()),
+                .unwrap_or_else(|_| "streamcast=debug,info".into()),
         )
         .init();
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        tracing::error!("backtrace:\n{}", std::backtrace::Backtrace::force_capture());
+        prev_hook(info);
+    }));
+    path
+}
+
+fn main() -> anyhow::Result<()> {
+    let log_path = init_logging();
 
     if cfg!(debug_assertions) {
         tracing::warn!(
@@ -155,13 +229,32 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    tracing::info!(
+        "streamcast {} starting on {} {}; source={} preset={} {}x{}@{} audio={} encoder={} bind={}:{} show_cursor={} pin={}; log file: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        settings.source.label(),
+        preset.name,
+        preset.width,
+        preset.height,
+        preset.fps,
+        settings.audio.label(),
+        settings.encoder.label(),
+        settings.bind,
+        settings.port,
+        settings.show_cursor,
+        if settings.pin.is_some() { "set" } else { "off" },
+        log_path.display(),
+    );
+
     let opts = PipelineOpts {
         show_cursor: settings.show_cursor,
         audio: settings.audio,
         encoder: settings.encoder,
     };
 
-    if args.headless {
+    let result = if args.headless {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -184,5 +277,10 @@ fn main() -> anyhow::Result<()> {
                 "this build has no GUI (feature `gui` disabled); rerun with --headless or rebuild with default features"
             )
         }
+    };
+    match &result {
+        Ok(()) => tracing::info!("streamcast exiting normally"),
+        Err(e) => tracing::error!("streamcast exiting with error: {e}"),
     }
+    result
 }

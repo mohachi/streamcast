@@ -1318,6 +1318,11 @@ impl eframe::App for App {
 fn about_content(ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("streamcast").strong().size(18.0));
     ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(MUTED));
+    ui.label(
+        egui::RichText::new(format!("Log file: {}", crate::log_file_path().display()))
+            .small()
+            .color(MUTED),
+    );
     ui.add_space(4.0);
     ui.label("LAN screen streaming to browsers and native streamcast apps — no cloud, no internet needed.");
     ui.label("© 2026 Mohachi");
