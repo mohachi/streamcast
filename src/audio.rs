@@ -15,7 +15,9 @@
 //! the system libopus, like `h264` links libx264).
 
 use crate::config::AudioMode;
+#[cfg(not(target_os = "windows"))]
 use std::io::Read;
+#[cfg(not(target_os = "windows"))]
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -307,12 +309,16 @@ impl AudioSource for MixedSource {
 }
 
 /// `parec` child process streaming raw s16le PCM on stdout.
+/// Linux/PipeWire-Pulse only; Windows audio capture is not wired up
+/// yet (see `make_audio_source`).
+#[cfg(not(target_os = "windows"))]
 pub struct ParecSource {
     child: Child,
     stdout: ChildStdout,
     buf: Vec<u8>,
 }
 
+#[cfg(not(target_os = "windows"))]
 impl ParecSource {
     /// `device`: "@DEFAULT_MONITOR@" (system output), "@DEFAULT_SOURCE@" (mic).
     pub fn spawn(device: &str) -> Result<Self, String> {
@@ -341,6 +347,7 @@ impl ParecSource {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl AudioSource for ParecSource {
     fn next_block(&mut self) -> Option<Vec<i16>> {
         match self.stdout.read_exact(&mut self.buf) {
@@ -357,6 +364,7 @@ impl AudioSource for ParecSource {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl Drop for ParecSource {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -364,6 +372,7 @@ impl Drop for ParecSource {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn parec_leg(device: &str, problems: &mut Vec<String>) -> Box<dyn AudioSource> {
     match ParecSource::spawn(device) {
         Ok(s) => Box::new(s),
@@ -382,17 +391,39 @@ pub fn make_audio_source(
     stop: Arc<AtomicBool>,
 ) -> (Option<Box<dyn AudioSource>>, Option<String>) {
     let _ = &stop; // stop is observed by the audio thread loop, not sources
+                   // Real capture legs are parec (Linux/PipeWire) only for now; on
+                   // Windows report unavailable instead of spawning a missing binary.
+    #[cfg(windows)]
+    if matches!(
+        mode,
+        AudioMode::System | AudioMode::Mic | AudioMode::SystemMic
+    ) {
+        return (
+            None,
+            Some(
+                "audio capture is not available on Windows yet — that input is silent".to_string(),
+            ),
+        );
+    }
+    #[allow(unused_mut)] // mutated only by the parec legs (not on Windows)
     let mut problems: Vec<String> = Vec::new();
     let src: Box<dyn AudioSource> = match mode {
         AudioMode::Off => return (None, None),
         AudioMode::Synthetic => Box::new(ToneSource::new()),
+        #[cfg(not(target_os = "windows"))]
         AudioMode::System => parec_leg("@DEFAULT_MONITOR@", &mut problems),
+        #[cfg(not(target_os = "windows"))]
         AudioMode::Mic => parec_leg("@DEFAULT_SOURCE@", &mut problems),
+        #[cfg(not(target_os = "windows"))]
         AudioMode::SystemMic => {
             let sys = parec_leg("@DEFAULT_MONITOR@", &mut problems);
             let mic = parec_leg("@DEFAULT_SOURCE@", &mut problems);
             Box::new(MixedSource::new(sys, mic))
         }
+        // Unreachable on Windows (returned early above); present for
+        // match exhaustiveness.
+        #[cfg(target_os = "windows")]
+        AudioMode::System | AudioMode::Mic | AudioMode::SystemMic => Box::new(SilenceSource),
     };
     let note = if problems.is_empty() {
         None
