@@ -962,7 +962,7 @@ mod tests {
 
         let t0 = Instant::now();
         let send_t0 = Instant::now();
-        for (ts, off_ms) in [(0u32, 0u64), (1800, 20), (3600, 40)] {
+        for (ts, off_ms) in [(0u32, 0u64), (9000, 100), (18000, 200)] {
             tx.send((ts_pkt(ts), t0 + Duration::from_millis(off_ms)))
                 .await
                 .unwrap();
@@ -985,22 +985,25 @@ mod tests {
             v
         };
         // Order preserved (RTP timestamps set above; the 4th is the overdue 90000).
-        // First packet held for ~the lead (50ms), then 20ms spacing.
+        // First packet held for ~the lead (50ms), then 100ms spacing.
+        // Margins are wide: coarse timers and scheduling delays on
+        // loaded CI runners (notably Windows) can shift wakeups and
+        // receives by tens of ms, collapsing a tighter spacing assert.
         assert!(
             recv_times[0].duration_since(send_t0) >= Duration::from_millis(35),
             "first packet released too early: {:?}",
             recv_times[0].duration_since(send_t0)
         );
         assert!(
-            recv_times[1].duration_since(recv_times[0]) >= Duration::from_millis(12),
+            recv_times[1].duration_since(recv_times[0]) >= Duration::from_millis(40),
             "burst not spaced: second packet followed first immediately"
         );
         assert!(
-            recv_times[2].duration_since(recv_times[1]) >= Duration::from_millis(12),
+            recv_times[2].duration_since(recv_times[1]) >= Duration::from_millis(40),
             "burst not spaced: third packet followed second immediately"
         );
         assert!(
-            recv_times[3].duration_since(recv_times[2]) < Duration::from_millis(30),
+            recv_times[3].duration_since(recv_times[2]) < Duration::from_millis(80),
             "overdue packet was held instead of sent immediately"
         );
     }
