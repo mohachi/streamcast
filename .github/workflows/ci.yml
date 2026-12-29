@@ -88,6 +88,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
+          components: clippy
 
       # Correct form: @v2 with the tool input. (@cargo-ndk does not
       # resolve — that was the original job-setup failure.)
@@ -100,6 +101,20 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: android
+
+      # Clippy on the Android target (arm64 only — cfg code is
+      # shared with armv7): Android code was previously only
+      # rustc-checked (-D warnings in the build step below), so
+      # clippy lints in cfg(android) code went unseen.
+      - name: Clippy (Android target)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          RUSTFLAGS: -D warnings
+        run: >-
+          cargo ndk -t arm64-v8a clippy
+          --lib --no-default-features --features android
+          -- -D warnings
 
       - name: Build native libraries
         env:
