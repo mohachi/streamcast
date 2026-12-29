@@ -247,6 +247,9 @@ fn main() -> anyhow::Result<()> {
         if settings.pin.is_some() { "set" } else { "off" },
         log_path.display(),
     );
+    // App-lifetime usage summary, emitted on exit (see
+    // resource_log). Explicitly dropped before the exit line.
+    let app_usage = streamcast::resource_log::ResourceEvent::new("app");
 
     let opts = PipelineOpts {
         show_cursor: settings.show_cursor,
@@ -278,6 +281,7 @@ fn main() -> anyhow::Result<()> {
             )
         }
     };
+    drop(app_usage);
     match &result {
         Ok(()) => tracing::info!("streamcast exiting normally"),
         Err(e) => tracing::error!("streamcast exiting with error: {e}"),

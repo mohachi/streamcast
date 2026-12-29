@@ -4391,6 +4391,7 @@ dependencies = [
  "futures-util",
  "image",
  "jni 0.21.1",
+ "libc",
  "mdns-sd",
  "pipewire",
  "qrcode",
@@ -4405,6 +4406,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webrtc",
+ "windows-sys 0.61.2",
  "winresource",
  "x264-sys",
 ]

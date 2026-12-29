@@ -52,6 +52,20 @@ pipewire = { version = "*", optional = true }
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
+# Process CPU/memory readers for per-event usage summaries
+# (src/resource_log.rs). libc is only *called* on Linux (other Unix
+# targets report n/a); windows-sys is already transitive — made
+# direct, pinned to the 0.61 line already in the lockfile.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+] }
+
 [features]
 default = ["gui", "capture-xcap", "capture-wayland", "webrtc", "x264", "multicast"]
 gui = ["dep:eframe"]

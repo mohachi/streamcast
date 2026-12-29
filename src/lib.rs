@@ -23,6 +23,7 @@ pub mod net;
 pub mod pipeline;
 #[cfg(all(feature = "multicast", feature = "webrtc"))]
 pub mod receiver;
+pub mod resource_log;
 pub mod runtime;
 pub mod server;
 pub mod signaling;

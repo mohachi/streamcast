@@ -146,6 +146,11 @@ pub fn spawn_pipeline(
                 Arc::clone(&stop_thread),
                 opts.show_cursor,
             );
+            let _usage = crate::resource_log::ResourceEvent::new(format!(
+                "streaming {} {}",
+                source.label(),
+                preset.name
+            ));
             tracing::info!("pipeline started: source={} preset={}", source.label(), preset.name);
 
             // --- Phase 3A: LAN multicast publish + mDNS advertisement ---

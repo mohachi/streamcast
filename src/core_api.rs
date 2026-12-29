@@ -32,6 +32,9 @@ pub struct StreamcastCore {
     feed_anchor: Mutex<Option<(i64, Instant)>>,
     prev_feed_ts: Mutex<Option<i64>>,
     receiver_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Usage-summary guard for the single-session receiver (dropped
+    /// — and logged — by `stop_receive`).
+    receiver_usage: Mutex<Option<crate::resource_log::ResourceEvent>>,
     unit_rx: Mutex<Option<tokio::sync::mpsc::Receiver<ReceivedUnit>>>,
     pending_unit: Mutex<Option<ReceivedUnit>>,
     /// Multi-stream sessions (egui grid shell): one receiver per
@@ -66,6 +69,7 @@ impl StreamcastCore {
             feed_anchor: Mutex::new(None),
             prev_feed_ts: Mutex::new(None),
             receiver_task: Mutex::new(None),
+            receiver_usage: Mutex::new(None),
             unit_rx: Mutex::new(None),
             pending_unit: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
@@ -181,6 +185,8 @@ impl StreamcastCore {
         *self.unit_rx.lock().unwrap() = Some(rx);
         *self.pending_unit.lock().unwrap() = None;
         *self.receiver_task.lock().unwrap() = Some(task);
+        *self.receiver_usage.lock().unwrap() =
+            Some(crate::resource_log::ResourceEvent::new("watching stream"));
         Ok(())
     }
 
@@ -190,6 +196,9 @@ impl StreamcastCore {
         }
         let _ = self.unit_rx.lock().unwrap().take();
         let _ = self.pending_unit.lock().unwrap().take();
+        // Dropping the guard emits this session's usage summary.
+        let usage = self.receiver_usage.lock().unwrap().take();
+        drop(usage);
     }
 
     /// Blocking-pull the next received unit (call from a worker
@@ -229,10 +238,11 @@ impl StreamcastCore {
         self.stop_receive_for(id);
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let task = spawn_receiver(self.runtime_handle(), group, port, interface, tx)?;
+        let usage = crate::resource_log::ResourceEvent::new(format!("watching {id}"));
         self.sessions
             .lock()
             .unwrap()
-            .insert(id.to_string(), ReceiveSession { task, rx });
+            .insert(id.to_string(), ReceiveSession { task, rx, usage });
         Ok(())
     }
 
@@ -330,6 +340,9 @@ impl StreamcastCore {
 struct ReceiveSession {
     task: tokio::task::JoinHandle<()>,
     rx: tokio::sync::mpsc::Receiver<ReceivedUnit>,
+    /// Dropped (with its usage summary) when the session ends.
+    #[allow(dead_code)]
+    usage: crate::resource_log::ResourceEvent,
 }
 
 /// What `next_unit` delivered (payload fetched separately).
