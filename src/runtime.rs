@@ -469,8 +469,15 @@ pub fn spawn_pipeline(
                                             if h264_enc.as_ref().is_none_or(|e| {
                                                 e.width() != tw
                                                     || e.height() != th
-                                                    || e.in_width() != frame.width
-                                                    || e.in_height() != frame.height
+                                                    // Software encoders are fed the
+                                                    // resized (tw x th) frame, so their
+                                                    // in_* dims are the output dims by
+                                                    // construction; only VAAPI consumes
+                                                    // the full capture frame and needs
+                                                    // its input dims checked.
+                                                    || (e.is_vaapi()
+                                                        && (e.in_width() != frame.width
+                                                            || e.in_height() != frame.height))
                                             }) {
                                                 let kind = if hw_unavailable {
                                                     EncoderKind::Software
@@ -560,8 +567,9 @@ pub fn spawn_pipeline(
                                             if h264_low_enc.as_ref().is_none_or(|e| {
                                                 e.width() != lw
                                                     || e.height() != lh
-                                                    || e.in_width() != frame.width
-                                                    || e.in_height() != frame.height
+                                                    || (e.is_vaapi()
+                                                        && (e.in_width() != frame.width
+                                                            || e.in_height() != frame.height))
                                             }) {
                                                 let kind = if hw_unavailable {
                                                     EncoderKind::Software
