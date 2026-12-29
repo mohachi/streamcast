@@ -125,6 +125,17 @@ struct TileWorker {
     reader: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Keep a child console app (ffmpeg) from opening its own console
+/// window when spawned from this GUI process on Windows.
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn hide_console(_cmd: &mut Command) {}
+
 impl TileWorker {
     fn spawn(
         core: Arc<StreamcastCore>,
@@ -133,36 +144,36 @@ impl TileWorker {
         port: u16,
     ) -> Result<Self, String> {
         core.start_receive_for(id, group, port, StreamcastCore::lan_ip())?;
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-an",
-                "-vf",
-                FFMPEG_VF,
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "pipe:1",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                core.stop_receive_for(id);
-                format!("could not start ffmpeg ({e}) — is ffmpeg installed?")
-            })?;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-an",
+            "-vf",
+            FFMPEG_VF,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        hide_console(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| {
+            core.stop_receive_for(id);
+            format!("could not start ffmpeg ({e}) — is ffmpeg installed?")
+        })?;
         let mut stdin = child.stdin.take().expect("ffmpeg stdin");
         let mut stdout = child.stdout.take().expect("ffmpeg stdout");
         let child = Arc::new(Mutex::new(child));
@@ -1392,6 +1403,14 @@ pub fn run(settings: Settings) -> anyhow::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
+        // The wgpu/Vulkan path mangles text rendering on some Windows
+        // Intel drivers (outdated Vulkan driver: black-on-black text,
+        // suboptimal-present spam); glow (OpenGL) is solid there.
+        renderer: if cfg!(windows) {
+            eframe::Renderer::Glow
+        } else {
+            eframe::Renderer::Wgpu
+        },
         ..Default::default()
     };
     eframe::run_native(

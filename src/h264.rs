@@ -307,6 +307,17 @@ pub struct VaapiEncoder {
     started: bool,
 }
 
+/// Keep a child console app (ffmpeg) from opening its own console
+/// window when spawned from this GUI process on Windows.
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn hide_console(_cmd: &mut Command) {}
+
 impl VaapiEncoder {
     /// Create + probe. Err = VAAPI unusable here (no driver/device/
     /// ffmpeg, or no AU produced) — caller falls back to software.
@@ -413,8 +424,8 @@ impl VaapiEncoder {
 
     fn spawn(&mut self) -> Result<(), String> {
         let gop = (self.fps * 2).max(1);
-        let mut child = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error"])
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error"])
             .args(["-vaapi_device", &self.device])
             .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s", &format!("{}x{}", self.in_w, self.in_h)])
@@ -440,7 +451,9 @@ impl VaapiEncoder {
             .args(["-f", "h264", "pipe:1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        hide_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn ffmpeg (h264_vaapi on {}): {e}", self.device))?;
         let mut stdin = child.stdin.take().ok_or("ffmpeg stdin missing")?;
@@ -697,7 +710,12 @@ pub fn make_video_encoder(
         EncoderKind::Auto | EncoderKind::Hardware => {
             let Some(device) = detect_render_device() else {
                 return software(Some(
-                    "no /dev/dri/renderD* device — using libx264 software encode".into(),
+                    if cfg!(target_os = "windows") {
+                        "no hardware encoder on Windows yet — using libx264 software encode"
+                    } else {
+                        "no /dev/dri/renderD* device — using libx264 software encode"
+                    }
+                    .into(),
                 ));
             };
             match VaapiEncoder::new(
