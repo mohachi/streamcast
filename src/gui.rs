@@ -301,6 +301,12 @@ impl Tile {
 // ---------------------------------------------------------------------------
 
 fn apply_theme(ctx: &egui::Context) {
+    // Pin the dark theme: egui defaults to following the OS, and
+    // `set_style` below only writes the *active* theme slot. On a
+    // light-mode desktop our hardcoded dark panels would keep the
+    // default light style's black text (black-on-black). Forcing
+    // Dark makes the custom style apply regardless of OS theme.
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut style = (*ctx.style()).clone();
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
@@ -1403,9 +1409,11 @@ pub fn run(settings: Settings) -> anyhow::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport,
-        // The wgpu/Vulkan path mangles text rendering on some Windows
-        // Intel drivers (outdated Vulkan driver: black-on-black text,
-        // suboptimal-present spam); glow (OpenGL) is solid there.
+        // The wgpu/Vulkan path spams "suboptimal present" warnings
+        // on some Windows Intel drivers (outdated Vulkan driver);
+        // glow (OpenGL) is solid there. (Black-on-black text in
+        // Windows Light mode was a theme-slot issue — see
+        // apply_theme — not the renderer.)
         renderer: if cfg!(windows) {
             eframe::Renderer::Glow
         } else {
