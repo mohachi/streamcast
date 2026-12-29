@@ -137,15 +137,12 @@ jobs:
     # x264-sys (via system-deps) probes pkg-config on Windows and parses
     # the reported version (0.165.x -> x264_encoder_open_165), so the
     # manual SYSTEM_DEPS_* mode (which reports an empty version) cannot
-    # work. vcpkg ships both pkgconf and x264.pc; point PKG_CONFIG /
-    # PKG_CONFIG_PATH at them. X264_LIB_DIR is ignored by system-deps.
-    # RUSTFLAGS -L is for opus (#[link(name = "opus")] in src/audio.rs
-    # has no build script to emit a link-search flag).
-    env:
-      PKG_CONFIG: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\tools\pkgconf\pkgconf.exe
-      PKG_CONFIG_PATH: ${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib\pkgconfig
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
-      RUSTFLAGS: -L native=${{ env.VCPKG_ROOT }}\installed\x64-windows-static\lib
+    # work. vcpkg ships both pkgconf and x264.pc; the locate step below
+    # finds them and exports PKG_CONFIG/PKG_CONFIG_PATH via GITHUB_ENV.
+    # (The env context is not available in jobs.<job>.env, and the
+    # runner documents VCPKG_INSTALLATION_ROOT, not VCPKG_ROOT.)
+    # X264_LIB_DIR is ignored by system-deps. RUSTFLAGS -L is for opus
+    # (#[link(name = "opus")] in src/audio.rs has no build script).
     steps:
       - uses: actions/checkout@v5
 
@@ -154,6 +151,27 @@ jobs:
 
       - name: Install vcpkg libraries (x264, opus, pkgconf static)
         run: vcpkg install x264:x64-windows-static opus:x64-windows-static pkgconf:x64-windows-static --triplet x64-windows-static
+
+      # Export PKG_CONFIG/PKG_CONFIG_PATH/RUSTFLAGS (and LIBCLANG_PATH
+      # when libclang is present) for the cargo steps via GITHUB_ENV.
+      # Throws loudly if pkgconf or x264.pc is not where vcpkg puts them.
+      - name: Set pkg-config env for cargo steps
+        shell: pwsh
+        run: |
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root) { $root = $env:VCPKG_ROOT }
+          if (-not $root) { $root = "C:\vcpkg" }
+          $pkgconf = Get-ChildItem -Recurse -File "$root\installed\x64-windows-static\tools" -Filter pkgconf.exe | Select-Object -First 1
+          $pc = Get-ChildItem -Recurse -File "$root\installed\x64-windows-static\lib" -Filter x264.pc | Select-Object -First 1
+          if (-not $pkgconf -or -not $pc) { throw "pkgconf/x264.pc not found under $root\installed\x64-windows-static" }
+          "PKG_CONFIG=$($pkgconf.FullName)" >> $env:GITHUB_ENV
+          "PKG_CONFIG_PATH=$($pc.DirectoryName)" >> $env:GITHUB_ENV
+          "RUSTFLAGS=-L native=$root\installed\x64-windows-static\lib" >> $env:GITHUB_ENV
+          if (Test-Path "C:\Program Files\LLVM\bin\libclang.dll") {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          } elseif ($vc = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\*\bin\libclang.dll" -ErrorAction SilentlyContinue | Select-Object -First 1) {
+            "LIBCLANG_PATH=$($vc.DirectoryName)" >> $env:GITHUB_ENV
+          }
 
       - name: Install Rust (fmt + clippy)
         uses: dtolnay/rust-toolchain@stable
