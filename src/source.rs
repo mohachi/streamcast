@@ -184,20 +184,313 @@ pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Real screen capture via `scrap` (X11; under Wayland this sees the
-/// XWayland root window — native Wayland capture is Phase 3 via the
-/// xdg-desktop-portal). Enabled with feature `capture-xcap`.
+/// Cursor image fetched from the OS, ready to blend over a
+/// captured frame. `rgba` is straight-alpha RGBA with final
+/// per-pixel alpha (mask-derived when the color bitmap carries
+/// none); `x`/`y` is the draw position (hotspot applied) relative
+/// to the captured primary display's top-left corner.
+#[derive(Clone, PartialEq, Eq)]
+#[allow(dead_code)] // used by ScreenSource (feature capture-xcap)
+pub struct CursorImage {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Source-over blend of a cursor image into a packed RGBA frame.
+/// Only the cursor rect is touched; pixels outside the frame are
+/// clipped (negative offsets included). a=0 leaves the destination
+/// untouched, a=255 overwrites, otherwise per-channel compositing
+/// (`(s*a + d*(255-a) + 127) / 255`).
+#[allow(dead_code)]
+pub fn blend_cursor(dst: &mut [u8], dw: u32, dh: u32, cur: &CursorImage) {
+    let (dw, dh) = (dw as i32, dh as i32);
+    for cy in 0..cur.height as i32 {
+        let ty = cur.y + cy;
+        if ty < 0 || ty >= dh {
+            continue;
+        }
+        for cx in 0..cur.width as i32 {
+            let tx = cur.x + cx;
+            if tx < 0 || tx >= dw {
+                continue;
+            }
+            let si = (cy as u32 * cur.width + cx as u32) as usize * 4;
+            let Some(&a) = cur.rgba.get(si + 3) else {
+                continue;
+            };
+            if a == 0 {
+                continue;
+            }
+            let di = (ty as u32 * dw as u32 + tx as u32) as usize * 4;
+            if di + 4 > dst.len() || si + 4 > cur.rgba.len() {
+                continue;
+            }
+            if a == 255 {
+                dst[di..di + 4].copy_from_slice(&cur.rgba[si..si + 4]);
+            } else {
+                let a = a as u32;
+                for c in 0..3 {
+                    let s = cur.rgba[si + c] as u32;
+                    let d = dst[di + c] as u32;
+                    dst[di + c] = ((s * a + d * (255 - a) + 127) / 255) as u8;
+                }
+                dst[di + 3] = 255;
+            }
+        }
+    }
+}
+
+/// One bit of a 1bpp DIB mask (rows padded to a 32-bit stride,
+/// MSB first per byte).
+#[allow(dead_code)]
+fn mask_bit(bits: &[u8], stride: usize, x: u32, y: u32) -> bool {
+    bits.get(y as usize * stride + (x / 8) as usize)
+        .map(|b| (b >> (7 - (x % 8))) & 1 == 1)
+        .unwrap_or(false)
+}
+
+/// Resolve alpha for a color cursor whose DIB carries no alpha
+/// (all-zero channel): AND-mask bit 1 => transparent, 0 => opaque.
+#[allow(dead_code)]
+fn apply_and_mask_alpha(rgba: &mut [u8], cw: u32, ch: u32, mask: &[u8], stride: usize) {
+    for y in 0..ch {
+        for x in 0..cw {
+            let i = (y * cw + x) as usize * 4 + 3;
+            if i < rgba.len() {
+                rgba[i] = if mask_bit(mask, stride, x, y) { 0 } else { 255 };
+            }
+        }
+    }
+}
+
+/// Fetch the current OS cursor (Windows: GDI). Best-effort: any
+/// failure returns None and capture proceeds cursor-free. The
+/// non-Windows stub keeps scrap/X11 behavior unchanged for now
+/// (XFixes is a possible follow-up; Wayland portal already
+/// negotiates cursor mode separately).
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+fn fetch_cursor() -> Option<CursorImage> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+fn fetch_cursor() -> Option<CursorImage> {
+    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // SAFETY: initialized locals and handles owned by this call;
+    // GDI objects obtained from GetIconInfo are deleted below
+    // before returning, on every path.
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+            return None;
+        }
+        let mut icon: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(ci.hCursor, &mut icon) == 0 {
+            return None;
+        }
+        let img = fetch_cursor_image(&icon, ci.ptScreenPos);
+        if !icon.hbmColor.is_null() {
+            DeleteObject(icon.hbmColor as _);
+        }
+        if !icon.hbmMask.is_null() {
+            DeleteObject(icon.hbmMask as _);
+        }
+        img
+    }
+}
+
+/// Decode the `ICONINFO` of the current cursor into a `CursorImage`
+/// positioned relative to the primary monitor. Caller owns the
+/// GDI objects in `icon` and deletes them after this returns.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+unsafe fn fetch_cursor_image(
+    icon: &windows_sys::Win32::UI::WindowsAndMessaging::ICONINFO,
+    pt: windows_sys::Win32::Foundation::POINT,
+) -> Option<CursorImage> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::ICONINFO;
+    let (ox, oy) = primary_origin(pt)?;
+    // Mask DIB (1bpp, double height: AND rows then XOR rows),
+    // fetched lazily by the branches below via this helper.
+    let mask_dib = |icon: &ICONINFO| -> Option<(Vec<u8>, usize, u32, u32)> {
+        if icon.hbmMask.is_null() {
+            return None;
+        }
+        let (mw, mh, bpp) = bitmap_dims(icon.hbmMask)?;
+        if bpp != 1 || mw <= 0 || mh < 2 {
+            return None;
+        }
+        let (bits, stride) = dib_read(icon.hbmMask, mw as u32, mh as u32, 1)?;
+        Some((bits, stride, mw as u32, (mh / 2) as u32))
+    };
+
+    let (mut rgba, cw, ch): (Vec<u8>, u32, u32);
+    if !icon.hbmColor.is_null() {
+        let (bw, bh, bpp) = bitmap_dims(icon.hbmColor)?;
+        if bpp != 32 || bw <= 0 || bh <= 0 {
+            return None; // unsupported depth: skip rather than garble
+        }
+        (cw, ch) = (bw as u32, bh as u32);
+        let (bgra, _stride) = dib_read(icon.hbmColor, cw, ch, 32)?;
+        rgba = bgra_to_rgba(&bgra);
+        if rgba.len() != (cw * ch * 4) as usize {
+            return None;
+        }
+        if !rgba.chunks(4).any(|p| p[3] != 0) {
+            // No alpha in the color DIB (classic cursors): derive
+            // transparency from the AND mask, else assume opaque.
+            match mask_dib(icon) {
+                Some((mask, stride, mw, mh)) if mw == cw && mh == ch => {
+                    apply_and_mask_alpha(&mut rgba, cw, ch, &mask, stride);
+                }
+                _ => {
+                    for px in rgba.chunks_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+            }
+        }
+    } else {
+        // Monochrome cursor: shape from AND mask, black/white from
+        // XOR mask (AND=1 => transparent; the AND=1/XOR=1 invert
+        // combination is approximated as transparent).
+        let (mask, stride, mw, mh) = mask_dib(icon)?;
+        (cw, ch) = (mw, mh);
+        rgba = vec![0u8; (cw * ch * 4) as usize];
+        for y in 0..ch {
+            for x in 0..cw {
+                let i = (y * cw + x) as usize * 4;
+                let px: [u8; 4] = if mask_bit(&mask, stride, x, y) {
+                    [0, 0, 0, 0]
+                } else if mask_bit(&mask, stride, x, y + ch) {
+                    [255, 255, 255, 255]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                rgba[i..i + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    Some(CursorImage {
+        rgba,
+        width: cw,
+        height: ch,
+        x: pt.x - icon.xHotspot as i32 - ox,
+        y: pt.y - icon.yHotspot as i32 - oy,
+    })
+}
+
+/// (width, height, bits-per-pixel) of a GDI bitmap object.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+unsafe fn bitmap_dims(hbm: windows_sys::Win32::Graphics::Gdi::HBITMAP) -> Option<(i32, i32, u16)> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let mut bm: BITMAP = std::mem::zeroed();
+    if GetObjectW(
+        hbm as _,
+        std::mem::size_of::<BITMAP>() as i32,
+        &mut bm as *mut BITMAP as *mut std::ffi::c_void,
+    ) == 0
+    {
+        return None;
+    }
+    Some((bm.bmWidth, bm.bmHeight, bm.bmBitsPixel))
+}
+
+/// Read a bitmap's pixels top-down via GetDIBits. Returns the
+/// buffer (rows padded to 32-bit multiples) and the row stride.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+unsafe fn dib_read(
+    hbm: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    w: u32,
+    h: u32,
+    bits: u16,
+) -> Option<(Vec<u8>, usize)> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let hdc = GetDC(std::ptr::null_mut());
+    if hdc.is_null() {
+        return None;
+    }
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w as i32;
+    bi.bmiHeader.biHeight = -(h as i32); // negative: top-down rows
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = bits;
+    bi.bmiHeader.biCompression = 0; // BI_RGB
+    let stride = (w as usize * bits as usize).div_ceil(32) * 4;
+    let mut buf = vec![0u8; stride * h as usize];
+    let got = GetDIBits(
+        hdc,
+        hbm as _,
+        0,
+        h,
+        buf.as_mut_ptr() as *mut std::ffi::c_void,
+        &mut bi,
+        DIB_RGB_COLORS,
+    );
+    ReleaseDC(std::ptr::null_mut(), hdc);
+    (got > 0 && got as u32 == h).then_some((buf, stride))
+}
+
+/// Top-left corner (virtual-screen coords) of the primary monitor
+/// — the captured display's origin, which `ptScreenPos` must be
+/// made relative to. None if the point is on no monitor.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+unsafe fn primary_origin(pt: windows_sys::Win32::Foundation::POINT) -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    if MonitorFromPoint(pt, MONITOR_DEFAULTTONULL).is_null() {
+        return None;
+    }
+    let hp = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+    if hp.is_null() {
+        return None;
+    }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hp, &mut mi) == 0 {
+        return None;
+    }
+    Some((mi.rcMonitor.left, mi.rcMonitor.top))
+}
+
+/// Real screen capture via `scrap` (X11/non-Windows desktop; DXGI
+/// on Windows; under Wayland this sees the XWayland root window —
+/// native Wayland capture goes through the portal instead).
+/// Enabled with feature `capture-xcap`.
 #[cfg(feature = "capture-xcap")]
 pub struct ScreenSource {
     capturer: scrap::Capturer,
+    show_cursor: bool,
+    /// Last pristine (cursor-free) capture. Cursor motion alone
+    /// creates no desktop damage, so scrap reports WouldBlock;
+    /// this copy lets a cursor-only change be composited and
+    /// returned as a fresh frame without waiting for damage.
+    last_pristine: Option<Vec<u8>>,
+    last_cursor: Option<CursorImage>,
 }
 
 #[cfg(feature = "capture-xcap")]
 impl ScreenSource {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(show_cursor: bool) -> Result<Self, String> {
         let display = scrap::Display::primary().map_err(|e| format!("no primary display: {e}"))?;
         let capturer = scrap::Capturer::new(display).map_err(|e| format!("capturer init: {e}"))?;
-        Ok(Self { capturer })
+        Ok(Self {
+            capturer,
+            show_cursor,
+            last_pristine: None,
+            last_cursor: None,
+        })
     }
 }
 
@@ -207,9 +500,16 @@ impl FrameSource for ScreenSource {
         let (w, h) = (self.capturer.width() as u32, self.capturer.height() as u32);
         match self.capturer.frame() {
             Ok(frame) => {
-                let rgba = bgra_to_rgba(&frame);
+                let mut rgba = bgra_to_rgba(&frame);
                 if rgba.len() != (w * h * 4) as usize {
                     return None;
+                }
+                if self.show_cursor {
+                    self.last_pristine = Some(rgba.clone());
+                    self.last_cursor = fetch_cursor();
+                    if let Some(cur) = &self.last_cursor {
+                        blend_cursor(&mut rgba, w, h, cur);
+                    }
                 }
                 Some(Frame {
                     width: w,
@@ -218,7 +518,37 @@ impl FrameSource for ScreenSource {
                     captured_at: Instant::now(),
                 })
             }
-            Err(e) if e.to_string().to_lowercase().contains("would block") => None,
+            Err(e) if e.to_string().to_lowercase().contains("would block") => {
+                // No desktop damage. A cursor-only change still
+                // needs a frame: re-composite the pristine capture
+                // with the new cursor and hand it back as fresh
+                // (the pipeline then resizes/re-encodes it once).
+                if !self.show_cursor {
+                    return None;
+                }
+                let pristine = self.last_pristine.as_ref()?;
+                if pristine.len() != (w * h * 4) as usize {
+                    return None;
+                }
+                let cur = fetch_cursor()?;
+                let intersects = cur.x < w as i32
+                    && cur.y < h as i32
+                    && cur.x + cur.width as i32 > 0
+                    && cur.y + cur.height as i32 > 0;
+                let changed = self.last_cursor.as_ref() != Some(&cur);
+                self.last_cursor = Some(cur.clone());
+                if !changed || !intersects {
+                    return None;
+                }
+                let mut rgba = pristine.clone();
+                blend_cursor(&mut rgba, w, h, &cur);
+                Some(Frame {
+                    width: w,
+                    height: h,
+                    rgba,
+                    captured_at: Instant::now(),
+                })
+            }
             Err(_) => None,
         }
     }
@@ -272,7 +602,7 @@ pub fn make_source(
             // (e.g. user cancelled the picker), synthetic is clearer.
             #[cfg(feature = "capture-xcap")]
             if !wayland_failed {
-                match ScreenSource::new() {
+                match ScreenSource::new(show_cursor) {
                     Ok(s) => {
                         let note = if problems.is_empty() {
                             None
@@ -433,6 +763,83 @@ mod tests {
         // Just ensure it runs / dims right; exact pixel depends on t.
         assert_eq!((f.width, f.height), (64, 48));
         let _ = i2;
+    }
+
+    fn solid_cursor(rgba: Vec<u8>, w: u32, h: u32, x: i32, y: i32) -> CursorImage {
+        CursorImage {
+            rgba,
+            width: w,
+            height: h,
+            x,
+            y,
+        }
+    }
+
+    #[test]
+    fn blend_cursor_opaque_overwrites_and_transparent_skips() {
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        for px in dst.chunks_mut(4) {
+            px.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        // 2x2 cursor: opaque red, transparent, half-alpha green, opaque blue.
+        let cur = solid_cursor(
+            vec![
+                255, 0, 0, 255, //
+                0, 255, 0, 0, //
+                0, 255, 0, 128, //
+                0, 0, 255, 255,
+            ],
+            2,
+            2,
+            1,
+            1,
+        );
+        blend_cursor(&mut dst, 4, 4, &cur);
+        let at = |x: usize, y: usize| &dst[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+        assert_eq!(at(1, 1), &[255, 0, 0, 255]);
+        assert_eq!(at(2, 1), &[10, 20, 30, 255], "a=0 leaves dst untouched");
+        // a=128 green over (10,20,30): r=(0*128+10*127+127)/255=5, g=(255*128+20*127+127)/255=138, b=(0+30*127+127)/255=15
+        assert_eq!(at(1, 2), &[5, 138, 15, 255]);
+        assert_eq!(at(2, 2), &[0, 0, 255, 255]);
+        assert_eq!(at(0, 0), &[10, 20, 30, 255], "outside rect untouched");
+    }
+
+    #[test]
+    fn blend_cursor_clips_at_edges() {
+        let mut dst = vec![0u8; 2 * 2 * 4];
+        for px in dst.chunks_mut(4) {
+            px.copy_from_slice(&[9, 9, 9, 255]);
+        }
+        // Cursor hangs off the top-left corner: only its (1,1) pixel lands.
+        let cur = solid_cursor(vec![255u8; 2 * 2 * 4], 2, 2, -1, -1);
+        blend_cursor(&mut dst, 2, 2, &cur);
+        assert_eq!(&dst[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&dst[4..8], &[9, 9, 9, 255]);
+        // Fully outside: no-op, no panic.
+        let cur = solid_cursor(vec![255u8; 4], 1, 1, 100, -50);
+        blend_cursor(&mut dst, 2, 2, &cur);
+        assert_eq!(&dst[0..4], &[255, 255, 255, 255]);
+        // Hangs off the bottom-right.
+        let cur = solid_cursor([7u8, 7, 7, 255].repeat(4), 2, 2, 1, 1);
+        blend_cursor(&mut dst, 2, 2, &cur);
+        assert_eq!(&dst[12..16], &[7, 7, 7, 255]);
+    }
+
+    #[test]
+    fn and_mask_drives_alpha() {
+        // 8x1 cursor, stride 4 (one 32-bit word). Mask bits: 1010_0000...
+        let mut rgba = vec![200u8; 8 * 4];
+        for px in rgba.chunks_mut(4) {
+            px[3] = 0;
+        }
+        let mask = [0b1010_0000u8, 0, 0, 0];
+        apply_and_mask_alpha(&mut rgba, 8, 1, &mask, 4);
+        let alphas: Vec<u8> = rgba.chunks(4).map(|p| p[3]).collect();
+        assert_eq!(alphas, vec![0, 255, 0, 255, 255, 255, 255, 255]);
+        // mask_bit reads MSB-first and ignores out-of-range reads.
+        assert!(mask_bit(&mask, 4, 0, 0));
+        assert!(!mask_bit(&mask, 4, 1, 0));
+        assert!(!mask_bit(&mask, 4, 99, 99));
     }
 
     #[test]
