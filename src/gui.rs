@@ -1310,14 +1310,30 @@ impl eframe::App for App {
         self.poll_discovery();
         self.sync_self_tile();
         self.drain_tile_frames(ctx);
-        // Repaint cadence: fast only while something moves
-        // (publishing / watching). A constant 16 ms request also
-        // keeps an occluded (inactive-workspace) surface cycling
-        // through renders, which correlates with compositor
-        // ping-timeout "Application Not Responding" dialogs on
-        // workspace switch under Hyprland/winit.
-        let active = self.running || self.tiles.iter().any(|t| t.worker.is_some());
-        ctx.request_repaint_after(Duration::from_millis(if active { 16 } else { 500 }));
+        // Repaint cadence: 16 ms only while watching (the video
+        // tile needs frame-rate repaints; drain_tile_frames relies
+        // on this loop). While merely publishing, stats/notes only
+        // change a few times a second, so 250 ms is plenty — a
+        // constant 16 ms request also keeps an occluded
+        // (inactive-workspace) surface cycling through renders,
+        // which correlates with compositor ping-timeout
+        // "Application Not Responding" dialogs on workspace switch
+        // under Hyprland/winit. Measured on Windows: the 60fps
+        // repaint while streaming cost ~65% of a core (render +
+        // present outside update()); minimizing the window — which
+        // stops repaints entirely — dropped process CPU from
+        // ~207% to ~142% of one core with identical pipeline work.
+        // User input still repaints immediately (egui/winit), so
+        // controls stay responsive at the slower cadence.
+        let watching = self.tiles.iter().any(|t| t.worker.is_some());
+        let delay_ms = if watching {
+            16
+        } else if self.running {
+            250
+        } else {
+            500
+        };
+        ctx.request_repaint_after(Duration::from_millis(delay_ms));
 
         egui::TopBottomPanel::top("brand")
             .frame(
