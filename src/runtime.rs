@@ -46,6 +46,65 @@ impl PipelineOpts {
     }
 }
 
+/// One-entry cache of the last CPU-resized frame, keyed by the
+/// source frame's capture stamp + source dims + target box.
+/// Duplicate ticks re-encode the same source frame every tick
+/// (RTP cadence on a static screen); without this cache each tick
+/// paid a full resize of identical pixels (~24ms of the ~48ms
+/// resize average measured on the Windows test laptop). A hit
+/// returns the cached `Arc` (still re-encoded per tick — only the
+/// resize is skipped). Any fresh capture, box step-down, or
+/// low-tier box change misses and recomputes.
+struct ResizeCache {
+    stamp: Option<Instant>,
+    src_w: u32,
+    src_h: u32,
+    box_w: u32,
+    box_h: u32,
+    frame: Option<Arc<Frame>>,
+}
+
+impl ResizeCache {
+    fn new() -> Self {
+        Self {
+            stamp: None,
+            src_w: 0,
+            src_h: 0,
+            box_w: 0,
+            box_h: 0,
+            frame: None,
+        }
+    }
+
+    /// Resized frame for `frame` at this box, from cache when the
+    /// (stamp, src dims, box) key matches. `stamp` is the source
+    /// frame's own capture time — for duplicate ticks the caller
+    /// passes the original frame's stamp (the tick's stamp is
+    /// rewritten to "now" when the duplicate is synthesized).
+    fn get(&mut self, frame: &Frame, stamp: Instant, box_w: u32, box_h: u32) -> Arc<Frame> {
+        if self.stamp == Some(stamp)
+            && self.src_w == frame.width
+            && self.src_h == frame.height
+            && self.box_w == box_w
+            && self.box_h == box_h
+        {
+            if let Some(f) = &self.frame {
+                return Arc::clone(f);
+            }
+        }
+        let f = Arc::new(resize_to_fit(frame, box_w, box_h));
+        *self = Self {
+            stamp: Some(stamp),
+            src_w: frame.width,
+            src_h: frame.height,
+            box_w,
+            box_h,
+            frame: Some(Arc::clone(&f)),
+        };
+        f
+    }
+}
+
 /// RTP duration for the next access unit on the sender timeline.
 ///
 /// The media clock receivers see must advance at wall-clock rate:
@@ -345,6 +404,10 @@ pub fn spawn_pipeline(
             // Latest real captured frame, kept for duplicate ticks
             // (see the loop below).
             let mut last_frame: Option<Frame> = None;
+            // Resized-frame caches (hi/low tier): duplicate ticks
+            // reuse the identical resize instead of recomputing it.
+            let mut resize_cache_hi = ResizeCache::new();
+            let mut resize_cache_low = ResizeCache::new();
             #[cfg(feature = "webrtc")]
             let mut h264_enc: Option<crate::h264::VideoEncoder> = None;
             #[cfg(feature = "webrtc")]
@@ -454,6 +517,16 @@ pub fn spawn_pipeline(
                             // Duplicates exist only to keep the H.264
                             // path flowing; re-encoding JPEG for them
                             // would be pure waste.
+                            // Cache key for resized frames: duplicate
+                            // ticks carry a rewritten "now" stamp, so
+                            // key them by the original capture's stamp.
+                            let eff_stamp = if is_duplicate {
+                                last_frame
+                                    .as_ref()
+                                    .map_or(frame.captured_at, |f| f.captured_at)
+                            } else {
+                                frame.captured_at
+                            };
                             let need_jpeg = !is_duplicate && state.mjpeg_viewer_count() > 0;
                             // CPU resize is now lazy: only MJPEG and the
                             // software encoder need it. VAAPI scales on
@@ -461,7 +534,7 @@ pub fn spawn_pipeline(
                             let mut resized: Option<Arc<Frame>> = None;
                             let jpeg_ok = if need_jpeg {
                                 let resize_start = Instant::now();
-                                let r = Arc::new(resize_to_fit(&frame, box_w, box_h));
+                                let r = resize_cache_hi.get(&frame, eff_stamp, box_w, box_h);
                                 let took = resize_start.elapsed();
                                 resize_total += took;
                                 if is_duplicate {
@@ -563,9 +636,9 @@ pub fn spawn_pipeline(
                                                 } else {
                                                     if resized.is_none() {
                                                         let resize_start = Instant::now();
-                                                        resized = Some(Arc::new(resize_to_fit(
-                                                            &frame, box_w, box_h,
-                                                        )));
+                                                        resized = Some(resize_cache_hi.get(
+                                                            &frame, eff_stamp, box_w, box_h,
+                                                        ));
                                                         let took = resize_start.elapsed();
                                                         resize_total += took;
                                                         if is_duplicate {
@@ -638,22 +711,23 @@ pub fn spawn_pipeline(
                                                 prev_low_au_ts = None;
                                             }
                                             if let Some(enc) = h264_low_enc.as_mut() {
-                                                let low_resized: Option<Frame> = if enc.is_vaapi() {
-                                                    None // GPU scales from full frame
-                                                } else {
-                                                    let resize_start = Instant::now();
-                                                    let f = resize_to_fit(
-                                                        &frame,
-                                                        PipelineOpts::low_box(box_w, box_h).0,
-                                                        PipelineOpts::low_box(box_w, box_h).1,
-                                                    );
-                                                    let took = resize_start.elapsed();
-                                                    resize_total += took;
-                                                    if is_duplicate {
-                                                        resize_dup_total += took;
-                                                    }
-                                                    Some(f)
-                                                };
+                                                let low_resized: Option<Arc<Frame>> =
+                                                    if enc.is_vaapi() {
+                                                        None // GPU scales from full frame
+                                                    } else {
+                                                        let (lbw, lbh) =
+                                                            PipelineOpts::low_box(box_w, box_h);
+                                                        let resize_start = Instant::now();
+                                                        let f = resize_cache_low.get(
+                                                            &frame, eff_stamp, lbw, lbh,
+                                                        );
+                                                        let took = resize_start.elapsed();
+                                                        resize_total += took;
+                                                        if is_duplicate {
+                                                            resize_dup_total += took;
+                                                        }
+                                                        Some(f)
+                                                    };
                                                 let src_rgba: &[u8] = match &low_resized {
                                                     Some(f) => &f.rgba,
                                                     None => &frame.rgba,
@@ -954,6 +1028,25 @@ mod tests {
     use super::*;
     use crate::config::PRESETS;
     use std::time::Duration as StdDuration;
+
+    #[test]
+    fn resize_cache_hits_on_same_stamp_and_box() {
+        let f = Frame::solid(1920, 1080, [10, 20, 30, 255]);
+        let stamp = Instant::now();
+        let mut cache = ResizeCache::new();
+        let a = cache.get(&f, stamp, 960, 540);
+        assert_eq!((a.width, a.height), (960, 540));
+        // Duplicate tick: same source stamp + box -> same Arc, no recompute.
+        let b = cache.get(&f, stamp, 960, 540);
+        assert!(Arc::ptr_eq(&a, &b), "duplicate tick must hit the cache");
+        // Fresh capture (new stamp) recomputes.
+        let c = cache.get(&f, stamp + Duration::from_millis(33), 960, 540);
+        assert!(!Arc::ptr_eq(&a, &c), "fresh frame must recompute");
+        // Box step-down recomputes even at the same stamp.
+        let d = cache.get(&f, stamp + Duration::from_millis(33), 640, 360);
+        assert_eq!((d.width, d.height), (640, 360));
+        assert!(!Arc::ptr_eq(&c, &d));
+    }
 
     #[test]
     fn rtp_duration_telescopes_to_wall_clock() {
