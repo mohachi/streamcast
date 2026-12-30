@@ -318,10 +318,18 @@ pub fn spawn_pipeline(
             // (averaged over the last 60 frames at emit time).
             let mut capture_total = Duration::ZERO;
             let mut resize_total = Duration::ZERO;
+            let mut resize_dup_total = Duration::ZERO;
             let mut jpeg_total = Duration::ZERO;
             let mut h264_total = Duration::ZERO;
             let mut encode_total = Duration::ZERO;
+            let mut queue_total = Duration::ZERO;
             let mut sample_frames: u64 = 0;
+            let mut fresh_count: u64 = 0;
+            let mut dup_count: u64 = 0;
+            // Pipeline-thread CPU attribution across sample windows.
+            let mut prev_thread_cpu = crate::resource_log::thread_cpu_secs();
+            let mut prev_sample_at = Instant::now();
+            let mut prev_dropped: u64 = 0;
             // Per-AU encoder timestamps of the last published AU per
             // tier: an AU's RTP duration is the spacing between
             // successive AUs' capture times. (The old code reused the
@@ -413,6 +421,7 @@ pub fn spawn_pipeline(
                     }
                 }
                 if let Some(frame) = queue.pop() {
+                            queue_total += frame.captured_at.elapsed();
                             let (tw, th) = scaled_dims(frame.width, frame.height, box_w, box_h);
                             stats.width.store(tw, Ordering::Relaxed);
                             stats.height.store(th, Ordering::Relaxed);
@@ -450,7 +459,11 @@ pub fn spawn_pipeline(
                             let jpeg_ok = if need_jpeg {
                                 let resize_start = Instant::now();
                                 let r = Arc::new(resize_to_fit(&frame, box_w, box_h));
-                                resize_total += resize_start.elapsed();
+                                let took = resize_start.elapsed();
+                                resize_total += took;
+                                if is_duplicate {
+                                    resize_dup_total += took;
+                                }
                                 resized = Some(Arc::clone(&r));
                                 let jpeg_start = Instant::now();
                                 let encoded = jpeg_encode(&r, preset.jpeg_quality);
@@ -523,9 +536,10 @@ pub fn spawn_pipeline(
                                                 if let Some(e) = &enc {
                                                     stats.set_encoder_label(e.backend_label());
                                                     tracing::info!(
-                                                        "h264 encoder ready: {} {}x{} @{}kbps",
+                                                        "h264 encoder ready: {} {}x{} @{}kbps threads={}",
                                                         e.backend_label(), tw, th,
-                                                        preset.bitrate_kbps
+                                                        preset.bitrate_kbps,
+                                                        e.threads_label()
                                                     );
                                                 }
                                                 h264_enc = enc;
@@ -549,7 +563,11 @@ pub fn spawn_pipeline(
                                                         resized = Some(Arc::new(resize_to_fit(
                                                             &frame, box_w, box_h,
                                                         )));
-                                                        resize_total += resize_start.elapsed();
+                                                        let took = resize_start.elapsed();
+                                                        resize_total += took;
+                                                        if is_duplicate {
+                                                            resize_dup_total += took;
+                                                        }
                                                     }
                                                     &resized.as_ref().unwrap().rgba
                                                 };
@@ -626,7 +644,11 @@ pub fn spawn_pipeline(
                                                         PipelineOpts::low_box(box_w, box_h).0,
                                                         PipelineOpts::low_box(box_w, box_h).1,
                                                     );
-                                                    resize_total += resize_start.elapsed();
+                                                    let took = resize_start.elapsed();
+                                                    resize_total += took;
+                                                    if is_duplicate {
+                                                        resize_dup_total += took;
+                                                    }
                                                     Some(f)
                                                 };
                                                 let src_rgba: &[u8] = match &low_resized {
@@ -664,6 +686,11 @@ pub fn spawn_pipeline(
                                     let encode_elapsed = enc_start.elapsed();
                                     stats.record_latency(encode_elapsed, frame.captured_at.elapsed());
                                     encode_total += encode_elapsed;
+                                    if is_duplicate {
+                                        dup_count += 1;
+                                    } else {
+                                        fresh_count += 1;
+                                    }
                                     sample_frames += 1;
                                     frame_no += 1;
                                     if frame_no.is_multiple_of(60) {
@@ -673,23 +700,81 @@ pub fn spawn_pipeline(
                                         // resize/jpeg/h264 = CPU stages,
                                         // encode_ms = resize..publish total
                                         // (the adaptive step-down signal).
+                                        // pipe_cpu% = this thread's own CPU
+                                        // over the window (excludes x264
+                                        // workers); resize_dup_ms / fresh /
+                                        // dup price duplicate ticks on a
+                                        // static screen separately.
                                         let n = sample_frames.max(1) as f64;
                                         let avg = |d: Duration| d.as_secs_f64() * 1000.0 / n;
+                                        let snap = stats.snapshot();
+                                        let dropped_delta =
+                                            snap.frames_dropped.saturating_sub(prev_dropped);
+                                        prev_dropped = snap.frames_dropped;
+                                        #[cfg(feature = "webrtc")]
+                                        let (hub_viewers, low_viewers) =
+                                            state.webrtc.as_ref().map_or((0, 0), |h| {
+                                                (h.viewer_count(), h.low_viewer_count())
+                                            });
+                                        #[cfg(not(feature = "webrtc"))]
+                                        let (hub_viewers, low_viewers) = (0, 0);
+                                        #[cfg(all(feature = "webrtc", feature = "multicast"))]
+                                        let mcast_active = state
+                                            .webrtc
+                                            .as_ref()
+                                            .is_some_and(|h| h.multicast_active());
+                                        #[cfg(not(all(feature = "webrtc", feature = "multicast")))]
+                                        let mcast_active = false;
+                                        let now_thread_cpu =
+                                            crate::resource_log::thread_cpu_secs();
+                                        let pipe_wall = prev_sample_at.elapsed().as_secs_f64();
+                                        let pipe_cpu = match (prev_thread_cpu, now_thread_cpu) {
+                                            (Some(a), Some(b)) if pipe_wall > 0.0 && b >= a => {
+                                                Some((b - a) / pipe_wall * 100.0)
+                                            }
+                                            _ => None,
+                                        };
+                                        prev_thread_cpu = now_thread_cpu;
+                                        prev_sample_at = Instant::now();
+                                        let pipe_cpu_s = match pipe_cpu {
+                                            Some(v) => format!("{v:.1}"),
+                                            None => "n/a".to_string(),
+                                        };
                                         tracing::debug!(
-                                            "frame {frame_no}: capture_ms={:.1} resize_ms={:.1} jpeg_ms={:.1} h264_ms={:.1} encode_ms={:.1} frame_age_ms={:.1}",
+                                            "frame {frame_no}: src={}x{} box={}x{} fresh={} dup={} pipe_cpu%={} queue_ms={:.1} capture_ms={:.1} resize_ms={:.1} resize_dup_ms={:.1} jpeg_ms={:.1} h264_ms={:.1} encode_ms={:.1} frame_age_ms={:.1} fps={:.1} bitrate_kbps={} dropped={} viewers hub={} low={} mjpeg={} mcast={}",
+                                            frame.width,
+                                            frame.height,
+                                            box_w,
+                                            box_h,
+                                            fresh_count,
+                                            dup_count,
+                                            pipe_cpu_s,
+                                            avg(queue_total),
                                             avg(capture_total),
                                             avg(resize_total),
+                                            avg(resize_dup_total),
                                             avg(jpeg_total),
                                             avg(h264_total),
                                             avg(encode_total),
                                             frame.captured_at.elapsed().as_secs_f64() * 1000.0,
+                                            snap.fps,
+                                            snap.bitrate_kbps,
+                                            dropped_delta,
+                                            hub_viewers,
+                                            low_viewers,
+                                            state.mjpeg_viewer_count(),
+                                            mcast_active,
                                         );
                                         capture_total = Duration::ZERO;
                                         resize_total = Duration::ZERO;
+                                        resize_dup_total = Duration::ZERO;
                                         jpeg_total = Duration::ZERO;
                                         h264_total = Duration::ZERO;
                                         encode_total = Duration::ZERO;
+                                        queue_total = Duration::ZERO;
                                         sample_frames = 0;
+                                        fresh_count = 0;
+                                        dup_count = 0;
                                     }
                                     // Adaptive resolution: sustained slow
                                     // encodes shrink the box (floor 360p)

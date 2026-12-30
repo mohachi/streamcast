@@ -81,6 +81,10 @@ pub struct H264Encoder {
     enc: *mut x::x264_t,
     pub width: u32,
     pub height: u32,
+    /// Resolved x264 thread count (logged for CPU attribution).
+    pub threads: i32,
+    /// True when x264 auto-sized the thread count from core count.
+    pub threads_auto: bool,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -95,7 +99,7 @@ impl H264Encoder {
                 "H264 needs even non-zero dims, got {width}x{height}"
             ));
         }
-        let enc = unsafe {
+        let (enc, threads, threads_auto) = unsafe {
             let mut param: x::x264_param_t = std::mem::zeroed();
             let preset = CString::new("ultrafast").unwrap();
             let tune = CString::new("zerolatency").unwrap();
@@ -113,16 +117,28 @@ impl H264Encoder {
             param.i_keyint_max = (fps.max(1) * 2) as c_int; // 2 s GOP
             param.b_annexb = 1;
             param.b_repeat_headers = 1;
+            // x264 resolves i_threads<=0 ("auto") to the core count
+            // internally; mirror that for the log line.
+            let threads_auto = param.i_threads <= 0;
+            let threads = if threads_auto {
+                std::thread::available_parallelism()
+                    .map(|n| n.get() as c_int)
+                    .unwrap_or(1)
+            } else {
+                param.i_threads
+            };
             let e = x::x264_encoder_open(&mut param);
             if e.is_null() {
                 return Err("x264_encoder_open failed".into());
             }
-            e
+            (e, threads, threads_auto)
         };
         Ok(Self {
             enc,
             width,
             height,
+            threads,
+            threads_auto,
             y: vec![0; (width * height) as usize],
             u: vec![0; (width * height / 4) as usize],
             v: vec![0; (width * height / 4) as usize],
@@ -614,6 +630,21 @@ impl VideoEncoder {
             #[cfg(feature = "x264")]
             Self::Software(_) => "libx264",
             Self::Vaapi(_) => "h264_vaapi",
+        }
+    }
+    /// Worker-thread description for the "encoder ready" log line
+    /// (CPU attribution: x264 threadpool vs pipeline thread).
+    pub fn threads_label(&self) -> String {
+        match self {
+            #[cfg(feature = "x264")]
+            Self::Software(e) => {
+                if e.threads_auto {
+                    format!("{} (auto)", e.threads)
+                } else {
+                    format!("{}", e.threads)
+                }
+            }
+            Self::Vaapi(_) => "n/a".to_string(),
         }
     }
     /// Encoded output width (what viewers see).

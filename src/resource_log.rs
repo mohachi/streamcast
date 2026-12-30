@@ -244,6 +244,45 @@ fn format_utc(t: SystemTime) -> String {
     format!("{yr:04}-{mo:02}-{dd:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
+/// Cumulative CPU time (user+kernel, seconds) of the *calling
+/// thread*. Used by the pipeline thread to attribute its own CPU
+/// separately from x264 worker threads and other subsystems.
+#[cfg(target_os = "linux")]
+pub fn thread_cpu_secs() -> Option<f64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime with a valid id and out-pointer.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    (rc == 0).then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
+}
+
+#[cfg(target_os = "windows")]
+pub fn thread_cpu_secs() -> Option<f64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    // SAFETY: pseudo-handle from GetCurrentThread; out-params point
+    // at initialized locals.
+    unsafe {
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        (GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) != 0).then_some(
+            (((k.dwHighDateTime as u64) << 32) | k.dwLowDateTime as u64) as f64 / 1e7
+                + (((u.dwHighDateTime as u64) << 32) | u.dwLowDateTime as u64) as f64 / 1e7,
+        )
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn thread_cpu_secs() -> Option<f64> {
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Platform counters (best-effort; None = report n/a)
 // ---------------------------------------------------------------------------
