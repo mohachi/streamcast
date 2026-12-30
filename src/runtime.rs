@@ -330,6 +330,9 @@ pub fn spawn_pipeline(
             let mut prev_thread_cpu = crate::resource_log::thread_cpu_secs();
             let mut prev_sample_at = Instant::now();
             let mut prev_dropped: u64 = 0;
+            // Periodic (30 s) process-wide resource snapshot.
+            let mut last_resource_at = Instant::now();
+            let mut last_resource_cpu = crate::resource_log::current_counters().0;
             // Per-AU encoder timestamps of the last published AU per
             // tier: an AU's RTP duration is the spacing between
             // successive AUs' capture times. (The old code reused the
@@ -775,6 +778,51 @@ pub fn spawn_pipeline(
                                         sample_frames = 0;
                                         fresh_count = 0;
                                         dup_count = 0;
+                                    }
+                                    // Periodic process-wide snapshot
+                                    // (30 s): correlates CPU/memory
+                                    // with step-downs and viewer joins
+                                    // inside long sessions.
+                                    if last_resource_at.elapsed() >= Duration::from_secs(30) {
+                                        let (cpu_s, mem_b) =
+                                            crate::resource_log::current_counters();
+                                        let wall = last_resource_at.elapsed().as_secs_f64();
+                                        let pct = match (last_resource_cpu, cpu_s) {
+                                            (Some(a), Some(b)) if wall > 0.0 && b >= a => {
+                                                Some((b - a) / wall * 100.0)
+                                            }
+                                            _ => None,
+                                        };
+                                        #[cfg(feature = "webrtc")]
+                                        let (r_hub, r_low) =
+                                            state.webrtc.as_ref().map_or((0, 0), |h| {
+                                                (h.viewer_count(), h.low_viewer_count())
+                                            });
+                                        #[cfg(not(feature = "webrtc"))]
+                                        let (r_hub, r_low) = (0, 0);
+                                        #[cfg(all(feature = "webrtc", feature = "multicast"))]
+                                        let r_mcast = state
+                                            .webrtc
+                                            .as_ref()
+                                            .is_some_and(|h| h.multicast_active());
+                                        #[cfg(not(all(feature = "webrtc", feature = "multicast")))]
+                                        let r_mcast = false;
+                                        tracing::debug!(
+                                            "resource: cpu_1core%={} memMB={} uptime={}s box={}x{} viewers hub={} low={} mjpeg={} mcast={}",
+                                            pct.map(|v| format!("{v:.1}"))
+                                                .unwrap_or_else(|| "n/a".to_string()),
+                                            mem_b.map(|b| format!("{:.1}", b as f64 / 1e6))
+                                                .unwrap_or_else(|| "n/a".to_string()),
+                                            stats.uptime().as_secs(),
+                                            box_w,
+                                            box_h,
+                                            r_hub,
+                                            r_low,
+                                            state.mjpeg_viewer_count(),
+                                            r_mcast,
+                                        );
+                                        last_resource_cpu = cpu_s;
+                                        last_resource_at = Instant::now();
                                     }
                                     // Adaptive resolution: sustained slow
                                     // encodes shrink the box (floor 360p)

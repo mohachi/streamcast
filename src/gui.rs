@@ -112,6 +112,8 @@ pub fn stats_summary(s: &StatsSnapshot) -> Vec<String> {
 struct TileCounters {
     au: AtomicU64,
     opus: AtomicU64,
+    /// Decoded rgb24 frames read from ffmpeg stdout.
+    decoded: AtomicU64,
 }
 
 struct TileWorker {
@@ -123,6 +125,7 @@ struct TileWorker {
     frame_rx: mpsc::Receiver<Vec<u8>>,
     writer: Option<std::thread::JoinHandle<()>>,
     reader: Option<std::thread::JoinHandle<()>>,
+    started: Instant,
 }
 
 /// Keep a child console app (ffmpeg) from opening its own console
@@ -208,6 +211,7 @@ impl TileWorker {
         };
         let reader = {
             let stop = Arc::clone(&stop);
+            let counters = Arc::clone(&counters);
             std::thread::Builder::new()
                 .name(format!("view-reader-{id}"))
                 .spawn(move || {
@@ -215,6 +219,7 @@ impl TileWorker {
                     while !stop.load(Ordering::Relaxed) {
                         match stdout.read_exact(&mut buf) {
                             Ok(()) => {
+                                counters.decoded.fetch_add(1, Ordering::Relaxed);
                                 // Drop newest on a full queue: the UI
                                 // only ever needs the latest frame.
                                 let _ = frame_tx.try_send(buf.clone());
@@ -234,6 +239,7 @@ impl TileWorker {
             frame_rx,
             writer,
             reader,
+            started: Instant::now(),
         })
     }
 
@@ -249,6 +255,26 @@ impl TileWorker {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
+        // Watch-session totals for the log (decode attribution:
+        // this process's receiver/GUI share vs the ffmpeg child's
+        // 640x360 decode — the child is a separate process).
+        let decoded = self.counters.decoded.load(Ordering::Relaxed);
+        let secs = self.started.elapsed().as_secs_f64();
+        tracing::debug!(
+            "watch {} stopped: au={} opus={} decoded={} {}x{} avg_fps={:.1} dur={:.1}s",
+            self.id,
+            self.counters.au.load(Ordering::Relaxed),
+            self.counters.opus.load(Ordering::Relaxed),
+            decoded,
+            TILE_W,
+            TILE_H,
+            if secs > 0.0 {
+                decoded as f64 / secs
+            } else {
+                0.0
+            },
+            secs,
+        );
         self.core.stop_receive_for(&self.id);
     }
 }
@@ -542,6 +568,11 @@ pub struct App {
     lan_ip: String,
     /// About (license & credits) modal window visible.
     show_about: bool,
+    /// GUI-thread cost accumulator for the periodic debug sample
+    /// (update() wall time; separates egui/texture work from decode).
+    ui_time_total: Duration,
+    ui_updates: u64,
+    ui_last_log: Instant,
 }
 
 impl App {
@@ -579,6 +610,9 @@ impl App {
             own_name,
             lan_ip,
             show_about: false,
+            ui_time_total: Duration::ZERO,
+            ui_updates: 0,
+            ui_last_log: Instant::now(),
         }
     }
 
@@ -1271,6 +1305,7 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let upd_start = Instant::now();
         self.poll_server();
         self.poll_discovery();
         self.sync_self_tile();
@@ -1328,6 +1363,23 @@ impl eframe::App for App {
                 .show(ctx, about_content);
         }
         self.show_about = show_about;
+        // Periodic GUI-thread cost sample (10 s): update_ms_avg is
+        // this thread's egui/layout/texture-upload wall time.
+        self.ui_time_total += upd_start.elapsed();
+        self.ui_updates += 1;
+        if self.ui_last_log.elapsed() >= Duration::from_secs(10) {
+            let n = self.ui_updates.max(1) as f64;
+            tracing::debug!(
+                "gui: update_ms_avg={:.2} updates={} running={} tiles={}",
+                self.ui_time_total.as_secs_f64() * 1000.0 / n,
+                self.ui_updates,
+                self.running,
+                self.tiles.len(),
+            );
+            self.ui_time_total = Duration::ZERO;
+            self.ui_updates = 0;
+            self.ui_last_log = Instant::now();
+        }
     }
 }
 

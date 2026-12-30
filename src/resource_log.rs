@@ -45,6 +45,12 @@ fn base() -> Instant {
     *BASE.get_or_init(Instant::now)
 }
 
+/// Instantaneous process counters: (cumulative CPU seconds,
+/// resident bytes). For periodic snapshots between event summaries.
+pub fn current_counters() -> (Option<f64>, Option<u64>) {
+    read_counters()
+}
+
 fn raw_sample() -> Sample {
     let (cpu_secs, mem_bytes) = read_counters();
     Sample {
